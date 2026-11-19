@@ -1,0 +1,26 @@
+# 3개월마다(1·4·7·10월 1일 09:00 KST) 자동 수집 → 구글 시트 업로드
+name: quarterly-lead-collect
+on:
+  schedule:
+    - cron: "0 0 1 1,4,7,10 *"   # UTC 00:00 = KST 09:00
+  workflow_dispatch: {}          # 수동 실행 버튼
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -r requirements.txt
+      - name: write service account
+        run: echo '${{ secrets.GOOGLE_SA_JSON_CONTENT }}' > service_account.json
+      - name: collect
+        env:
+          DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
+          NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
+          NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
+          GOOGLE_SA_JSON: service_account.json
+        run: python collect.py run --gsheet
+      - uses: actions/upload-artifact@v4
+        with: { name: leads, path: output/ }

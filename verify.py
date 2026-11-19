@@ -1,0 +1,202 @@
+"""
+기존 영업 시트(구글 시트에서 내려받은 .xlsx) ↔ 자동 수집 결과(.csv) 비교 검증.
+
+  python verify.py 영업시트.xlsx                       # 가장 최근 output/leads_*.csv와 비교
+  python verify.py 영업시트.xlsx output/leads_XXXX.csv  # 특정 결과 파일과 비교
+
+결과: output/verify_날짜_시간.xlsx
+  - 요약: 컬럼별 일치/근접/불일치/한쪽만 있음 개수
+  - 비교: 영업 시트 행마다 [시트값 | 수집값 | 판정]  (초록=일치, 노랑=근접·확인, 빨강=불일치)
+  - 미매칭: 수집 결과에서 못 찾은 영업 시트 행
+"""
+
+import datetime as dt
+import glob
+import os
+import re
+import sys
+
+import pandas as pd
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+import transform as T
+from existing_sheet import read_sales_sheet
+
+COLS = ["가맹본부(회사)", "브랜드", "홈페이지", "주소", "주소(대분류)", "업종",
+        "매장수 (개)", "직영점수", "가맹점수"]
+
+OK, NEAR, BAD, ONLY_SHEET, ONLY_NEW, EMPTY = "일치", "근접", "불일치", "시트에만", "수집에만", "-"
+
+SIDO = {
+    "서울": "서울특별시", "부산": "부산광역시", "대구": "대구광역시", "인천": "인천광역시",
+    "광주": "광주광역시", "대전": "대전광역시", "울산": "울산광역시", "세종": "세종특별자치시",
+    "경기": "경기도", "강원": "강원도", "충북": "충청북도", "충남": "충청남도",
+    "전북": "전라북도", "전남": "전라남도", "경북": "경상북도", "경남": "경상남도", "제주": "제주도",
+}
+REGION_ALIAS = {"충북": "충청", "충남": "충청", "천안": "충청", "전북": "전라", "전남": "전라",
+                "경북": "경상", "경남": "경상", "김해": "경상", "창원": "경상"}
+
+
+def empty(v):
+    return v is None or (isinstance(v, float) and v != v) or str(v).strip() in ("", "-", "nan")
+
+
+def addr_tokens(a):
+    """주소 → [시도, 시군구, 도로명/동] (표기 차이 정규화)"""
+    s = re.sub(r"\(.*?\)", " ", str(a))
+    toks = s.split()
+    if not toks:
+        return []
+    head = toks[0]
+    for short, full in SIDO.items():
+        if head.startswith(short):
+            head = full.replace("강원도", "강원").replace("제주도", "제주").replace("전라북도", "전북")
+            head = head[:2]  # 시도는 앞 두 글자로 비교 (서울시/서울특별시, 강원도/강원특별자치도)
+            break
+    return [head] + toks[1:3]
+
+
+def judge(col, a, b):
+    """a=시트값, b=수집값 → 판정"""
+    if empty(a) and empty(b):
+        return EMPTY
+    if empty(a):
+        return ONLY_NEW
+    if empty(b):
+        return ONLY_SHEET
+    if col in ("매장수 (개)", "직영점수", "가맹점수"):
+        x, y = T._num(a), T._num(b)
+        if x is None or y is None:
+            return BAD
+        if x == y:
+            return OK
+        return NEAR if abs(x - y) <= max(3, 0.1 * max(x, y)) else BAD
+    if col == "홈페이지":
+        return OK if T.domain_of(str(a)) == T.domain_of(str(b)) else BAD
+    if col == "가맹본부(회사)":
+        x, y = T.norm_company(a), T.norm_company(b)
+        return OK if x == y else (NEAR if x and y and (x in y or y in x) else BAD)
+    if col == "브랜드":
+        return OK if T.norm_brand(a) == T.norm_brand(b) else NEAR
+    if col == "주소":
+        x, y = addr_tokens(a), addr_tokens(b)
+        if x[:3] == y[:3]:
+            return OK
+        return NEAR if x[:2] == y[:2] else BAD  # 같은 시·구면 근접
+    if col == "주소(대분류)":
+        x = REGION_ALIAS.get(str(a).strip(), str(a).strip())
+        return OK if x == str(b).strip() else BAD
+    if col == "업종":  # 분류 체계가 달라 포함 여부로만 판단
+        x, y = re.sub(r"\s", "", str(a)), re.sub(r"\s", "", str(b))
+        return OK if x in y or any(p and p in x for p in y.split(">")) else NEAR
+    return OK if str(a).strip() == str(b).strip() else BAD
+
+
+def build_index(df):
+    by_brand, by_hq = {}, {}
+    for _, r in df.iterrows():
+        for k in {T.norm_brand(r["브랜드"]), T.norm_brand(r["브랜드"], drop_paren=False)}:
+            if k:
+                by_brand.setdefault(k, []).append(r)
+        k = T.norm_company(r["가맹본부(회사)"])
+        if k:
+            by_hq.setdefault(k, []).append(r)
+    return by_brand, by_hq
+
+
+def find(sheet_row, brand, by_brand, by_hq):
+    hq = T.norm_company(sheet_row.get("가맹본부(회사)"))
+    if brand:
+        rows = by_brand.get(T.norm_brand(brand)) or by_brand.get(T.norm_brand(brand, drop_paren=False))
+        if rows:
+            if len(rows) == 1:
+                return rows[0], "브랜드명"
+            for r in rows:
+                if hq and hq == T.norm_company(r["가맹본부(회사)"]):
+                    return r, "브랜드+본부명"
+            return rows[0], f"브랜드명(동명 {len(rows)}개, 확인필요)"
+    if hq and hq in by_hq:
+        rows = by_hq[hq]
+        return rows[0], "본부명" + (f"(브랜드 {len(rows)}개 중 첫 번째)" if len(rows) > 1 else "")
+    return None, "못 찾음"
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    xlsx = sys.argv[1]
+    csv = sys.argv[2] if len(sys.argv) > 2 else max(glob.glob("output/leads_*.csv"), key=os.path.getmtime)
+    print(f"영업 시트: {xlsx}\n수집 결과: {csv}")
+
+    sheet = read_sales_sheet(xlsx)
+    new = pd.read_csv(csv, dtype=str)
+    by_brand, by_hq = build_index(new)
+
+    rows, missing = [], []
+    for s in sheet:
+        brands = T.split_brands(s.get("브랜드")) or [None]
+        for b in brands:
+            m, how = find(s, b, by_brand, by_hq)
+            rec = {"시트 행": s["_row"], "시트 본부": s.get("가맹본부(회사)"), "시트 브랜드": b, "매칭": how}
+            if m is None:
+                missing.append(rec)
+            for c in COLS:
+                a = b if c == "브랜드" else s.get(c)
+                v = None if m is None else m.get(c)
+                rec[f"{c} | 시트"] = None if empty(a) else a
+                rec[f"{c} | 수집"] = None if empty(v) else v
+                rec[f"{c} | 판정"] = "-" if m is None else judge(c, a, v)
+            rows.append(rec)
+
+    cmp_df = pd.DataFrame(rows)
+    matched = cmp_df[cmp_df["매칭"] != "못 찾음"]
+    summ = []
+    for c in COLS:
+        vc = matched[f"{c} | 판정"].value_counts()
+        both = vc.get(OK, 0) + vc.get(NEAR, 0) + vc.get(BAD, 0)
+        summ.append({"컬럼": c, OK: vc.get(OK, 0), NEAR: vc.get(NEAR, 0), BAD: vc.get(BAD, 0),
+                     ONLY_SHEET: vc.get(ONLY_SHEET, 0), ONLY_NEW: vc.get(ONLY_NEW, 0),
+                     "일치율(둘 다 있을 때)": f"{vc.get(OK, 0) / both:.0%}" if both else "-",
+                     "일치+근접": f"{(vc.get(OK, 0) + vc.get(NEAR, 0)) / both:.0%}" if both else "-"})
+    summ_df = pd.DataFrame(summ)
+
+    head = pd.DataFrame([
+        {"컬럼": f"영업 시트 비교 대상 {len(cmp_df)}건 (브랜드 여러 개인 행은 나눠서)"},
+        {"컬럼": f"수집 결과에서 찾음 {len(matched)}건 / 못 찾음 {len(missing)}건"},
+        {"컬럼": "판정 기준: 매장수 ±10% 이내=근접 / 홈페이지는 도메인 비교 / 주소는 시도·시군구·도로명 비교(시·구만 같으면 근접)"},
+        {"컬럼": "업종은 분류 체계가 달라 포함 관계만 보고, 다르면 '근접'(확인용)으로 표시"},
+        {"컬럼": ""},
+    ])
+
+    os.makedirs("output", exist_ok=True)
+    out = os.path.join("output", f"verify_{dt.datetime.now():%Y%m%d_%H%M}.xlsx")
+    with pd.ExcelWriter(out, engine="openpyxl") as w:
+        head.to_excel(w, sheet_name="요약", index=False, header=False)
+        summ_df.to_excel(w, sheet_name="요약", index=False, startrow=len(head))
+        cmp_df.to_excel(w, sheet_name="비교", index=False)
+        pd.DataFrame(missing).to_excel(w, sheet_name="미매칭", index=False)
+
+        fills = {OK: "C6EFCE", NEAR: "FFEB9C", BAD: "FFC7CE", ONLY_SHEET: "F2F2F2", ONLY_NEW: "DDEBF7"}
+        ws = w.sheets["비교"]
+        hdr = [c.value for c in ws[1]]
+        for ci, name in enumerate(hdr, 1):
+            ws.column_dimensions[get_column_letter(ci)].width = 10 if "판정" in name else 22
+            ws.cell(1, ci).font = Font(bold=True)
+            ws.cell(1, ci).alignment = Alignment(wrap_text=True)
+            if "판정" in name:
+                for r in range(2, ws.max_row + 1):
+                    c = ws.cell(r, ci)
+                    if c.value in fills:
+                        fill = PatternFill("solid", fgColor=fills[c.value])
+                        for k in (ci - 2, ci - 1, ci):  # 시트값·수집값·판정 셀을 같이 칠함
+                            ws.cell(r, k).fill = fill
+        ws.freeze_panes = "E2"
+        w.sheets["요약"].column_dimensions["A"].width = 18
+
+    print("\n" + summ_df.to_string(index=False))
+    print(f"\n찾음 {len(matched)} / 못 찾음 {len(missing)}  →  {out}")
+
+
+if __name__ == "__main__":
+    main()
