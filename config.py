@@ -2,9 +2,10 @@
 설정 파일. 공정위 API 3종과 NAVER API HUB 경로는 공식 명세(swagger) 기준으로 채워져 있다.
 남은 것: GSHEET_SPREADSHEET_ID (구글 시트 업로드할 때만), BASE_YEAR (매년 갱신).
 
-공공데이터포털 활용신청 (인증키는 하나로 공통)
-  필수: 15125467 브랜드 목록 / 15125490 브랜드 가맹점 및 직영점정보
-  본부: 15125441 가맹본부 등록 목록(상호명) 또는 15125450 가맹본부 일반 정보 상세(상호명+주소+홈페이지)
+공공데이터포털 활용신청 (인증키는 하나로 공통) — 아래 3개
+  15125467 브랜드 목록 (브랜드·본부명·업종)
+  15125450 가맹본부 일반 정보 상세 (본부명·주소·홈페이지)
+  15125490 브랜드 가맹점 및 직영점정보 (가맹점수·직영점수·매장수)
 """
 
 # ---------------------------------------------------------------------------
@@ -30,9 +31,9 @@ BRAND_MASTER_API = {
     },
 }
 
-# (A-2) 가맹본부 정보 → 가맹본부관리번호로 (A)에 붙임. 위에서부터 시도하고, 활용신청 안 된 API는 건너뜀.
+# (A-2) 가맹본부 정보 → 가맹본부관리번호로 (A)에 붙임. 활용신청 안 된 API는 경고 후 건너뜀.
 HQ_INFO_APIS = [
-    # 본부 상호명 + 소재지 주소 + 홈페이지 (data.go.kr 15125450, 가맹본부 일반 정보 상세) ← 주소·홈페이지가 필요하면 신청
+    # 본부 상호명 + 소재지 주소 + 홈페이지 (data.go.kr 15125450, 가맹본부 일반 정보 상세)
     {
         "url": "https://apis.data.go.kr/1130000/FftcJnghdqrtrsGnrlDtl3_Service/getjnghdqrtrsGnlinfo2",
         "year_param": "jngBizCrtraYr",
@@ -40,13 +41,7 @@ HQ_INFO_APIS = [
         "fields": {"hq_no": "jnghdqrtrsMnno", "hq_name": "jnghdqrtrsConmNm",
                    "address": "lctnAddr", "homepage": "hmpgUrladr"},
     },
-    # 본부 상호명만 (data.go.kr 15125441, 가맹본부 등록 목록)
-    {
-        "url": "https://apis.data.go.kr/1130000/FftcJnghdqrtrsRgsInfo2_Service/getjnghdqrtrsListinfo",
-        "year_param": "jngBizCrtraYr",
-        "extra_params": {},
-        "fields": {"hq_no": "jnghdqrtrsMnno", "hq_name": "jnghdqrtrsConmNm"},
-    },
+    # ※ 15125441 '가맹본부 등록 목록'은 위 API의 부분집합(같은 본부·같은 상호명)이라 쓰지 않는다.
 ]
 
 # (B) 브랜드 가맹점 및 직영점정보: 업종 / 가맹점수 / 직영점수 / 전체매장수 (지역별 행)
