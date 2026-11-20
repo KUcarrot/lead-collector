@@ -23,7 +23,7 @@ import transform as T
 from existing_sheet import read_sales_sheet
 
 OUT_COLS = [
-    "가맹본부(회사)", "브랜드", "홈페이지", "주소", "주소(대분류)", "업종",
+    "가맹본부(회사)", "브랜드", "홈페이지", "주소", "주소(대분류)", "업종", "브랜드수",
     "매장수 (개)", "직영점수", "가맹점수",
     # 본부·브랜드 변경 (작년 정보공개서 대비, 바뀐 경우만 채움)
     "이전 가맹본부", "이전 브랜드",
@@ -98,6 +98,7 @@ def collect_one(brand, hq_hint, master_row, match_how, year, store_rows=None, ho
         rec["브랜드"] = master_row.get("brand_name") or brand
         rec["가맹본부(회사)"] = master_row.get("hq_name")
         rec["주소"] = master_row.get("address")
+        rec["브랜드수"] = master_row.get("brand_cnt")
         rec["브랜드관리번호"] = master_row.get("brand_no")
         rec["사업자번호"] = T.fmt_brno(master_row.get("brno"))
         rec.update(T.detect_changes(master_row, prev_row))

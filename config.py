@@ -40,7 +40,7 @@ HQ_INFO_APIS = [
         "year_param": "jngBizCrtraYr",
         "extra_params": {},
         "fields": {"hq_no": "jnghdqrtrsMnno", "hq_name": "jnghdqrtrsConmNm",
-                   "address": "lctnAddr", "homepage": "hmpgUrladr"},
+                   "address": "lctnAddr", "homepage": "hmpgUrladr", "brand_cnt": "brandCnt"},
     },
     # ※ 15125441 '가맹본부 등록 목록'은 위 API의 부분집합(같은 본부·같은 상호명)이라 쓰지 않는다.
 ]

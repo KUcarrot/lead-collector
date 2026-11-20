@@ -5,6 +5,9 @@
   - 브랜드 칸은 공정위 공식 브랜드명으로 통일, 가맹본부(회사)가 공정위와 다르면 업데이트 → 옛 값은 '이전 브랜드'·'이전 가맹본부'에
   - 시트 오른쪽 끝에 컬럼 5개를 만들어 채운다: 공정위 확인 / 사업자번호 / 브랜드관리번호 / 이전 가맹본부 / 이전 브랜드
   - 같은 브랜드가 2행 이상이면 → 그 행들의 가맹본부·브랜드 칸만 빨간 배경 (행은 그대로, 본부는 보지 않음)
+  - 홈페이지·주소·주소(대분류)·업종·브랜드수·매장수·직영점수·가맹점수: 빈 칸은 채우고 공정위와 다르면 수정
+    (주소를 바꾸면 원래 주소는 주소 오른쪽 '변경이전주소' 열에. 홈페이지는 빈 칸만 채움)
+  - 시트에 없는 브랜드 중 가맹점수 또는 직영점수 20~100개를 마지막 행 다음부터 추가 (--new-limit 로 개수 제한)
 
 안전장치
   - 기본은 '미리보기'만 (시트를 바꾸지 않음) → output/sync_preview_*.xlsx 에 바뀔 내용 목록
@@ -37,6 +40,26 @@ GROUP_ROW = 2                    # 새 컬럼 묶음 이름을 적을 행
 GROUP_LABEL = "공정위 자동 확인"
 WANT = {"가맹본부(회사)": "가맹본부(회사)", "브랜드": "브랜드"}
 
+# 채우고 검증할 컬럼: (시트 머리글, 수집 결과 컬럼, 단위, 종류)
+#   단위 hq = 본부 정보(여러 브랜드 칸이어도 같은 본부면 채움), brand = 브랜드가 하나인 행만
+FIELDS = [
+    ("홈페이지", "홈페이지", "hq", "url"),
+    ("주소", "주소", "hq", "addr"),
+    ("주소(대분류)", None, "hq", "region"),
+    ("업종", "업종", "brand", "text"),
+    ("브랜드수", "브랜드수", "hq", "int"),
+    ("매장수 (개)", "매장수 (개)", "brand", "int"),
+    ("직영점수", "직영점수", "brand", "int"),
+    ("가맹점수", "가맹점수", "brand", "int"),
+]
+PREV_ADDR = "변경이전주소"        # 주소를 공정위 기준으로 바꿀 때 원래 주소를 남기는 컬럼 (주소 바로 오른쪽)
+
+# 신규 브랜드 행에 넣는 고정값
+NEW_ROW_FIXED = {"리드인입": "공정위", "구분": "공정위 신규", "영업단계": "리드확보"}
+NEW_RANGE = (20, 100)            # 신규 브랜드 기준: 가맹점수 또는 직영점수가 이 범위
+REGION_ALIAS = {"충북": "충청", "충남": "충청", "천안": "충청", "전북": "전라", "전남": "전라",
+                "경북": "경상", "경남": "경상", "김해": "경상", "창원": "경상"}
+
 ST_OK, ST_UPD, ST_NONE, ST_CHECK = "일치", "업데이트", "공정위 없음", "확인필요"
 DUP_COLOR = "EA9999"             # 중복 행의 가맹본부·브랜드 칸 배경 (연한 빨강)
 MEMO = re.compile(r"^\(|컨택|예정|담당자|영업팀|소개|대기|미정")
@@ -53,6 +76,51 @@ def empty(v):
 # ---------------------------------------------------------------------------
 # 수집 결과 색인 (현재 이름 + 작년 이름)
 # ---------------------------------------------------------------------------
+
+def to_int(v):
+    try:
+        return int(float(str(v).replace(",", "").strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def blank(v):
+    return empty(v) or str(v).strip() in ("(없음)", "없음")
+
+
+def addr_key(a):
+    """주소 비교용: 시도 앞 두 글자 + 시군구 + 도로명 (괄호·상세 제외)"""
+    toks = re.sub(r"\(.*?\)", " ", str(a or "")).split()
+    return [toks[0][:2]] + toks[1:3] if toks else []
+
+
+def field_value(kind, ftc, home=None):
+    """공정위 행 → 시트에 쓸 값"""
+    if kind == "url":
+        return home
+    v = ftc
+    if kind == "int":
+        return to_int(v)
+    return None if empty(v) else str(v)
+
+
+def needs_update(kind, cur, new):
+    """시트 현재 값 cur 를 new 로 바꿔야 하나. 빈 칸이면 항상 채운다."""
+    if new is None or (kind != "int" and empty(new)):
+        return False
+    if blank(cur) and not (kind == "int" and str(cur).strip() == "0" and new == 0):
+        return True
+    if kind == "int":
+        return to_int(cur) != new
+    if kind == "addr":
+        return addr_key(cur) != addr_key(new)
+    if kind == "region":
+        c = str(cur).strip()
+        return REGION_ALIAS.get(c, c) != new
+    if kind == "url":
+        return T.domain_of(str(cur)) != T.domain_of(str(new))
+    return re.sub(r"\s", "", str(cur)) != re.sub(r"\s", "", str(new))
+
 
 def strip_brno(s):
     return re.sub(r"\s*\([\d-]+\)$", "", str(s or ""))
@@ -132,7 +200,8 @@ def find_brand(brand, hq, by_brand):
 # 행별 판단 → 할 일 목록
 # ---------------------------------------------------------------------------
 
-def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=False):
+def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=False, naver_home=None,
+         addr_fill_only=False):
     """
     values: 시트 전체 값 (2차원 리스트, 1행 = values[0])
     반환: (actions, report, layout)
@@ -149,6 +218,15 @@ def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=Fa
     missing = [k for k in WANT if k not in col]
     if missing:
         raise SystemExit(f"시트 머리글에서 열을 못 찾음: {missing}")
+    fcol = {}                    # 채울 컬럼·신규 행 고정값 컬럼 위치
+    for hr in HEADER_ROWS:
+        for ci, v in enumerate(values[hr - 1] if hr - 1 < len(values) else []):
+            for label in [f[0] for f in FIELDS] + ["번호", PREV_ADDR] + list(NEW_ROW_FIXED):
+                if clean(v) == clean(label) and label not in fcol:
+                    fcol[label] = ci + 1
+    need_home = {}               # 네이버로 홈페이지를 찾아야 하는 브랜드 (브랜드관리번호 → (브랜드, 본부))
+    present_ids = set()          # 시트에 이미 있는 브랜드관리번호
+    field_counts = {}
 
     actions, report = [], []
     # 새 컬럼 위치: 이미 있으면 그 자리, 없으면 마지막으로 쓰인 열 다음
@@ -177,6 +255,7 @@ def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=Fa
         brands = T.split_brands(brand_cell)
         out = {n: None for n in NEW_COLS}
         changes, strike = [], None
+        field_notes = []
         row_keys = set()             # 중복 판정 키: 공정위에서 찾으면 브랜드관리번호, 못 찾으면 이름
 
         if not brands or MEMO.search(brand_cell):
@@ -231,7 +310,65 @@ def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=Fa
                                                        same_hq(hq_cell, strip_brno(ftc_prev))) else hq_cell
                 out["사업자번호"] = ", ".join(dict.fromkeys(r["사업자번호"] for r in ftc if not empty(r["사업자번호"]))) or None
                 out["브랜드관리번호"] = ", ".join(dict.fromkeys(r["브랜드관리번호"] for r in ftc)) or None
+                # 빈 칸 채우기 + 틀린 값 업데이트
+                field_notes = []
+                single = len(brands) == 1 and len(found) == 1
+                if len(hqs) == 1:
+                    f0 = ftc[0]
+                    ftc_home = None if empty(f0.get("홈페이지")) else f0["홈페이지"]
+                    # 공정위 홈페이지는 '본부' 사이트 → 브랜드가 여럿인 본부면 다른 브랜드 사이트일 수 있어 네이버를 먼저
+                    if ftc_home and single and (to_int(f0.get("브랜드수")) or 1) > 1:
+                        ftc_home = None
+                    home, home_note = ftc_home, None
+                    if not ftc_home and single and blank(get(row, fcol.get("홈페이지", 0))):
+                        if naver_home is None:
+                            need_home[f0["브랜드관리번호"]] = (f0["브랜드"], f0["가맹본부(회사)"])
+                        else:
+                            home, st_ = naver_home.get(f0["브랜드관리번호"], (None, None))
+                            if not home and not empty(f0.get("홈페이지")):   # 네이버에도 없으면 본부 사이트라도
+                                home, st_ = f0["홈페이지"], "본부사이트"
+                            home_note = "홈페이지 확인필요" if home and st_ != "검증됨" else None
+                    final_addr = None
+                    # 매장수가 2배 넘게 차이 나면 브랜드 매칭이 틀렸거나 기준이 다를 수 있어 숫자는 건드리지 않는다
+                    skip_counts = False
+                    if single and fcol.get("매장수 (개)"):
+                        a_, b_ = to_int(get(row, fcol["매장수 (개)"])), to_int(f0.get("매장수 (개)"))
+                        if a_ and b_ is not None and (b_ == 0 or max(a_, b_) / max(1, min(a_, b_)) > 2):
+                            skip_counts = True
+                            hold = (hold + " · " if hold else "") + f"{ST_CHECK}(매장수 차이 큼: 시트 {a_} / 공정위 {b_})"
+                    for label, lcol, level, kind in FIELDS:
+                        ci = fcol.get(label)
+                        if not ci or (level == "brand" and not single):
+                            continue
+                        cur = get(row, ci)
+                        if kind == "int" and level == "brand" and skip_counts:
+                            continue
+                        if kind == "addr" and addr_fill_only and not blank(cur):
+                            final_addr = cur
+                            continue
+                        if kind == "url":
+                            new = home
+                            if not blank(cur):
+                                continue  # 기존 홈페이지는 덮어쓰지 않는다 (시트 쪽이 브랜드 전용 사이트인 경우가 많음)
+                        elif kind == "region":
+                            new = T.address_to_region(final_addr if final_addr is not None else cur)
+                        else:
+                            new = field_value(kind, f0.get(lcol))
+                        if kind == "addr":
+                            final_addr = new if needs_update(kind, cur, new) else cur
+                        if needs_update(kind, cur, new):
+                            changes.append(("set", ri, ci, new))
+                            if kind == "addr" and not blank(cur) and fcol.get(PREV_ADDR):
+                                changes.append(("set", ri, fcol[PREV_ADDR], cur))   # 원래 주소 보관
+                            what = "채움" if blank(cur) else "수정"
+                            field_counts[(label, what)] = field_counts.get((label, what), 0) + 1
+                            field_notes.append(f"{label}: {cur if not blank(cur) else '(빈칸)'} → {new}")
+                    if home_note and any(a[2] == fcol.get("홈페이지") for a in changes if a[0] == "set"):
+                        hold = (hold + " · " if hold else "") + home_note
+                present_ids.update(r["브랜드관리번호"] for r in ftc)
                 st = ST_UPD if changes else (hold or ST_OK)
+                if changes and hold:
+                    st += " · " + hold
                 if none:
                     st += f" (공정위 없음: {', '.join(b for b, _ in none)})"
                 if ambiguous:
@@ -259,7 +396,7 @@ def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=Fa
                        "브랜드 →": next((a[3] for a in changes if a[0] == "set" and a[2] == c_brand), None),
                        "가맹본부 →": next((a[3] for a in changes if a[0] == "set" and a[2] == c_hq), None),
                        "취소선": {True: "긋기", False: "풀기"}.get(strike), "이전 가맹본부": out["이전 가맹본부"],
-                       "이전 브랜드": out["이전 브랜드"]})
+                       "이전 브랜드": out["이전 브랜드"], "값 채움·수정": "; ".join(field_notes) or None})
     # 같은 브랜드가 2행 이상이면 그 행들의 가맹본부·브랜드 칸에 빨간 배경 (행은 그대로 둔다)
     dup_of = {}
     for rows_ in dup_groups.values():
@@ -276,8 +413,81 @@ def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=Fa
     new_cols = [col["NEW:" + n] for n in NEW_COLS]
     layout = {"last_col": max([last_used] + new_cols), "ref_col": min(new_cols) - 1,
               "new_first": min(new_cols), "new_last": max(new_cols), "n_rows": len(values),
-              "brand_col": c_brand}
+              "brand_col": c_brand, "fcol": fcol, "col": col, "need_home": need_home,
+              "present_ids": present_ids, "field_counts": field_counts,
+              "last_data_row": max((ri for ri in range(max(HEADER_ROWS) + 1, len(values) + 1)
+                                    if not empty(get(values[ri - 1], c_brand)) or not empty(get(values[ri - 1], c_hq))),
+                                   default=max(HEADER_ROWS)),
+              "max_no": max([n for n in (to_int(get(r, fcol.get("번호", 0))) for r in values[max(HEADER_ROWS):]) if n]
+                            + [0])}
     return actions, report, layout
+
+
+def ensure_prev_addr_col(values):
+    """'변경이전주소' 컬럼이 없으면 주소 바로 오른쪽에 있다고 보고 values 를 한 칸씩 민다 (미리보기용 가상 삽입).
+    반환: (values, 삽입할 열 번호 or None)"""
+    hit_prev, addr_col = False, None
+    for hr in HEADER_ROWS:
+        for ci, v in enumerate(values[hr - 1] if hr - 1 < len(values) else []):
+            if clean(v) == clean(PREV_ADDR):
+                hit_prev = True
+            if clean(v) == clean("주소") and addr_col is None:
+                addr_col = ci + 1
+    if hit_prev or addr_col is None:
+        return values, None
+    at = addr_col + 1                                   # 1부터 센 새 열 번호
+    out = [list(r[:at - 1]) + [""] + list(r[at - 1:]) for r in values]
+    out[min(HEADER_ROWS) - 1][at - 1] = PREV_ADDR       # 주소 머리글과 같은 행(2행, 2~4행 병합)
+    return out, at
+
+
+def new_brand_candidates(leads, present_ids, limit=None):
+    """시트에 없는 브랜드 중 가맹점수 또는 직영점수가 NEW_RANGE 안인 것 (가맹점수 범위 안인 것 먼저, 그 안에선 많은 순)"""
+    lo, hi = NEW_RANGE
+    f = pd.to_numeric(leads["가맹점수"], errors="coerce")
+    d = pd.to_numeric(leads["직영점수"], errors="coerce")
+    cand = leads[(f.between(lo, hi) | d.between(lo, hi)) & ~leads["브랜드관리번호"].isin(present_ids)].copy()
+    cand["_f"], cand["_d"] = f, d
+    cand["_in"] = f.between(lo, hi)   # 가맹점수가 범위 안인 브랜드를 먼저, 직영점수만 범위 안인 건 뒤에
+    cand = cand.sort_values(["_in", "_f", "_d"], ascending=False)
+    return cand.head(limit) if limit else cand
+
+
+def plan_new_rows(cand, layout, naver_home=None):
+    """신규 브랜드를 마지막 데이터 행 다음부터 한 행씩 쓴다."""
+    fcol, col = layout["fcol"], layout["col"]
+    c_hq, c_brand = col["가맹본부(회사)"], col["브랜드"]
+    nc = {n: col["NEW:" + n] for n in NEW_COLS}
+    actions, rows = [], []
+    ri, no = layout["last_data_row"], layout["max_no"]
+    for r in cand.to_dict("records"):
+        ri, no = ri + 1, no + 1
+        own = not empty(r.get("홈페이지")) and (to_int(r.get("브랜드수")) or 1) <= 1
+        home, st_ = (r["홈페이지"], "공정위등록") if own else (naver_home or {}).get(r["브랜드관리번호"], (None, None))
+        if not home and not empty(r.get("홈페이지")):
+            home, st_ = r["홈페이지"], "본부사이트"
+        vals = {c_hq: r["가맹본부(회사)"], c_brand: r["브랜드"]}
+        if fcol.get("번호"):
+            vals[fcol["번호"]] = no
+        for label, v in NEW_ROW_FIXED.items():
+            if fcol.get(label):
+                vals[fcol[label]] = v
+        for label, lcol, level, kind in FIELDS:
+            if not fcol.get(label):
+                continue
+            v = home if kind == "url" else (T.address_to_region(r["주소"]) if kind == "region"
+                                           else field_value(kind, r.get(lcol)))
+            if v is not None:
+                vals[fcol[label]] = v
+        vals[nc["공정위 확인"]] = "신규 추가" + (" · 홈페이지 확인필요" if home and st_ not in ("공정위등록", "검증됨") else "")
+        vals[nc["사업자번호"]] = r.get("사업자번호")
+        vals[nc["브랜드관리번호"]] = r["브랜드관리번호"]
+        actions += [("set", ri, c, v) for c, v in vals.items() if v is not None]
+        rows.append({"행": ri, "가맹본부": r["가맹본부(회사)"], "브랜드": r["브랜드"], "업종": r.get("업종"),
+                     "가맹점수": to_int(r.get("가맹점수")), "직영점수": to_int(r.get("직영점수")),
+                     "홈페이지": home, "주소": r.get("주소")})
+    layout["new_last_row"] = ri
+    return actions, pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -306,8 +516,14 @@ def apply_xlsx(src, sheet_name, actions, layout, out_path):
     import openpyxl
     wb = openpyxl.load_workbook(src)
     ws = wb[sheet_name] if sheet_name else wb.worksheets[0]
-    if any(a[0] == "header" for a in actions):
+    if layout.get("insert_at"):
+        ws.insert_cols(layout["insert_at"])
+    if any(a[0] == "header" and a[2] >= layout["new_first"] for a in actions):
         format_new_cols_xlsx(ws, layout)
+    t = layout.get("last_data_row")
+    for r in range(ws.max_row + 1, layout.get("new_last_row", 0) + 1):   # 신규 행: 마지막 데이터 행 서식 복사
+        for c in range(1, layout["last_col"] + 1):
+            ws.cell(r, c)._style = copy.copy(ws.cell(t, c)._style)
     for a in actions:
         if a[0] in ("set", "header"):
             ws.cell(a[1], a[2]).value = a[3]
@@ -332,7 +548,8 @@ def open_gsheet(url):
     sa = os.environ.get("GOOGLE_SA_JSON")
     if not sa or not os.path.exists(sa):
         raise SystemExit(".env의 GOOGLE_SA_JSON(서비스 계정 키 파일)이 없습니다. README '구글 시트 연결'을 참고하세요.")
-    sh = gspread.service_account(filename=sa).open_by_key(m.group(1))
+    from gspread.http_client import BackOffHTTPClient   # 요청 한도(429) 걸리면 기다렸다 재시도
+    sh = gspread.service_account(filename=sa, http_client=BackOffHTTPClient).open_by_key(m.group(1))
     ws = sh.get_worksheet_by_id(int(gid.group(1))) if gid else sh.sheet1
     return sh, ws
 
@@ -343,13 +560,34 @@ def apply_gsheet(sh, ws, actions, layout):
     backup = f"{ws.title[:60]}_백업_{stamp}"
     sh.duplicate_sheet(ws.id, new_sheet_name=backup)
     print(f"  백업 탭 만듦: {backup}")
+    if layout.get("insert_at"):   # '변경이전주소' 열 끼워 넣기 (주소 열 서식 상속) + 머리글 2~4행 병합
+        c0 = layout["insert_at"] - 1
+        sh.batch_update({"requests": [
+            {"insertDimension": {"range": {"sheetId": ws.id, "dimension": "COLUMNS", "startIndex": c0, "endIndex": c0 + 1},
+                                 "inheritFromBefore": True}},
+            {"mergeCells": {"range": {"sheetId": ws.id, "startRowIndex": min(HEADER_ROWS) - 1,
+                                      "endRowIndex": max(HEADER_ROWS), "startColumnIndex": c0, "endColumnIndex": c0 + 1},
+                            "mergeType": "MERGE_ALL"}}]})
+        ws = sh.get_worksheet_by_id(ws.id)
+        print(f"  '{PREV_ADDR}' 열 추가")
     if layout["last_col"] > ws.col_count:
         ws.add_cols(layout["last_col"] - ws.col_count)
+    grid_rows = ws.row_count
+    if layout.get("new_last_row", 0) > grid_rows:   # 신규 브랜드가 시트 끝을 넘으면 행 추가 + 서식 복사
+        ws.add_rows(layout["new_last_row"] - grid_rows)
+        t = layout["last_data_row"] - 1
+        sh.batch_update({"requests": [{"copyPaste": {
+            "source": {"sheetId": ws.id, "startRowIndex": t, "endRowIndex": t + 1,
+                       "startColumnIndex": 0, "endColumnIndex": layout["last_col"]},
+            "destination": {"sheetId": ws.id, "startRowIndex": grid_rows, "endRowIndex": layout["new_last_row"],
+                            "startColumnIndex": 0, "endColumnIndex": layout["last_col"]},
+            "pasteType": "PASTE_FORMAT"}}]})
     data = [{"range": rowcol_to_a1(a[1], a[2]), "values": [[a[3] if a[3] is not None else ""]]}
             for a in actions if a[0] in ("set", "header")]
-    for i in range(0, len(data), 500):
-        ws.batch_update(data[i:i + 500], value_input_option="RAW")
-    if any(a[0] == "header" for a in actions):  # 새 컬럼 서식: 기존 머리글·데이터 칸 서식 복사 + 너비 + 병합
+    for i in range(0, len(data), 5000):   # 한 번에 5,000칸씩 (요청 수를 줄여 분당 한도를 피함)
+        ws.batch_update(data[i:i + 5000], value_input_option="RAW")
+        print(f"    값 쓰기 {min(i + 5000, len(data)):,}/{len(data):,}", flush=True)
+    if any(a[0] == "header" and a[2] >= layout["new_first"] for a in actions):  # 새 컬럼 처음 만들 때만: 서식 복사·너비·병합
         sid, h0, h1 = ws.id, min(HEADER_ROWS) - 1, max(HEADER_ROWS)
         n0, n1 = layout["new_first"] - 1, layout["new_last"]
         fmt = [
@@ -383,11 +621,47 @@ def apply_gsheet(sh, ws, actions, layout):
                   "startColumnIndex": a[2] - 1, "endColumnIndex": a[2]},
         "cell": {"userEnteredFormat": {"backgroundColor": rgb(a[3])}},
         "fields": "userEnteredFormat.backgroundColor"}} for a in actions if a[0] == "fill"]
-    for i in range(0, len(reqs), 200):
-        sh.batch_update({"requests": reqs[i:i + 200]})
+    for i in range(0, len(reqs), 1000):
+        sh.batch_update({"requests": reqs[i:i + 1000]})
 
 
 # ---------------------------------------------------------------------------
+
+def find_homepages(need, workers=None):
+    """{브랜드관리번호: (브랜드, 본부)} → {브랜드관리번호: (url, 상태)}  (collect.py와 같은 판별 로직)"""
+    import sources
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(item):
+        no, (brand, hq) = item
+        try:
+            return no, T.pick_homepage(brand, hq or "", sources.naver_local(brand),
+                                       sources.naver_webkr(f"{brand} 공식 홈페이지"))
+        except Exception:  # noqa: BLE001
+            return no, (None, None)
+    import json
+    cache_path = os.path.join(config.OUTPUT_DIR, "naver_homepage_cache.json")   # 같은 날 다시 돌릴 때 재검색 방지
+    try:
+        cache = json.load(open(cache_path, encoding="utf-8"))
+        if cache.get("date") != dt.date.today().isoformat():
+            cache = {}
+    except (OSError, ValueError):
+        cache = {}
+    hits = cache.get("data", {})
+    out = {k: tuple(v) for k, v in hits.items() if k in need}
+    todo = {k: v for k, v in need.items() if k not in out}
+    if out:
+        print(f"    (오늘 찾아 둔 {len(out):,}개는 캐시 사용, 새로 {len(todo):,}개 검색)", flush=True)
+    with ThreadPoolExecutor(max_workers=workers or config.NAVER_WORKERS) as ex:
+        for i, (no, res) in enumerate(ex.map(one, todo.items()), 1):
+            out[no] = res
+            if i % 200 == 0:
+                print(f"    … {i:,}/{len(todo):,}", flush=True)
+    hits.update({k: list(v) for k, v in out.items()})
+    os.makedirs(config.OUTPUT_DIR, exist_ok=True)
+    json.dump({"date": dt.date.today().isoformat(), "data": hits}, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False)
+    return out
+
 
 def main():
     from dotenv import load_dotenv
@@ -400,6 +674,11 @@ def main():
     ap.add_argument("--apply", action="store_true", help="구글 시트에 실제로 반영 (백업 탭을 먼저 만듦)")
     ap.add_argument("--strike", action="store_true", help="공정위에 없는 브랜드 행에 취소선 (기본: 상태만 표시)")
     ap.add_argument("--strike-no-brand", action="store_true", help="--strike 와 함께: 브랜드 칸이 빈 행도 취소선")
+    ap.add_argument("--no-fill", action="store_true", help="홈페이지·주소·업종·매장수 등 채우기/수정 안 함")
+    ap.add_argument("--no-new", action="store_true", help="신규 브랜드 행 추가 안 함")
+    ap.add_argument("--new-limit", type=int, help="신규 브랜드 최대 개수 (기본: 기준에 맞는 전부)")
+    ap.add_argument("--no-naver", action="store_true", help="홈페이지를 네이버로 찾지 않음 (공정위 등록 홈페이지만)")
+    ap.add_argument("--addr-fill-only", action="store_true", help="주소는 빈 칸만 채우고 기존 주소는 바꾸지 않음")
     args = ap.parse_args()
 
     leads_path = args.leads or max(glob.glob(os.path.join(config.OUTPUT_DIR, "leads_*.csv")), key=os.path.getmtime)
@@ -418,6 +697,10 @@ def main():
         sh, ws = open_gsheet(args.url)
         values, sheet_title = ws.get_all_values(), ws.title
     print(f"영업 시트: {sheet_title} ({len(values):,}행)")
+    values, insert_at = ensure_prev_addr_col(values)
+    if insert_at:
+        from gspread.utils import rowcol_to_a1
+        print(f"'{PREV_ADDR}' 컬럼을 주소 오른쪽({rowcol_to_a1(1, insert_at)[:-1]}열)에 새로 끼워 넣습니다 (오른쪽 열은 한 칸씩 밀림)")
 
     prev_names = set()
     try:  # 작년 브랜드 목록 — 올해 정보공개서에만 빠진 브랜드는 취소선 대신 '확인필요'
@@ -431,7 +714,27 @@ def main():
     except Exception as e:  # noqa: BLE001
         print(f"(작년 브랜드 목록을 못 받음 — 올해 기준으로만 판단: {e})")
 
-    actions, report, layout = plan(values, leads, args.strike and args.strike_no_brand, frozenset(prev_names), args.strike)
+    run = lambda nh: plan(values, leads, args.strike and args.strike_no_brand, frozenset(prev_names), args.strike,
+                          naver_home=nh, addr_fill_only=args.addr_fill_only)
+    actions, report, layout = run(None)                       # 1차: 네이버로 찾을 홈페이지 목록
+    cand = pd.DataFrame() if args.no_new else new_brand_candidates(leads, layout["present_ids"], args.new_limit)
+    need = {} if args.no_fill else dict(layout["need_home"])
+    need.update({r["브랜드관리번호"]: (r["브랜드"], r["가맹본부(회사)"]) for r in cand.to_dict("records")
+                 if empty(r.get("홈페이지")) or (to_int(r.get("브랜드수")) or 1) > 1})
+    naver_home = {}
+    if need and not args.no_naver:
+        print(f"홈페이지 네이버 검색 {len(need):,}개 (공정위에 등록 홈페이지가 없는 브랜드)…", flush=True)
+        naver_home = find_homepages(need)
+    actions, report, layout = run(naver_home)                 # 2차: 최종 계획
+    if args.no_fill:
+        report["값 채움·수정"] = None
+        fill_cols = {layout["fcol"][f[0]] for f in FIELDS if f[0] in layout["fcol"]}
+        actions = [a for a in actions if not (a[0] == "set" and a[2] in fill_cols)]
+    new_actions, new_rows = plan_new_rows(cand, layout, naver_home) if len(cand) else ([], pd.DataFrame())
+    actions += new_actions
+    if insert_at:
+        actions.insert(0, ("header", min(HEADER_ROWS), insert_at, PREV_ADDR))
+    layout["insert_at"] = insert_at
 
     n_strike = sum(1 for a in actions if a[0] == "strike" and a[2])
     n_unstrike = sum(1 for a in actions if a[0] == "strike" and not a[2])
@@ -441,6 +744,17 @@ def main():
           f"취소선 긋기 {n_strike}행 / 풀기 {n_unstrike}행 / 중복 표시(빨강) {report['중복 행'].notna().sum()}행 / "
           f"셀 쓰기 {sum(1 for a in actions if a[0] in ('set', 'header'))}개")
 
+    if layout["field_counts"] and not args.no_fill:
+        fc = layout["field_counts"]
+        print("\n값 채움·수정 (행 수):")
+        for label, *_ in FIELDS:
+            a_, b_ = fc.get((label, "채움"), 0), fc.get((label, "수정"), 0)
+            if a_ or b_:
+                print(f"  {label}: 빈칸 채움 {a_} / 틀린 값 수정 {b_}")
+    if len(new_rows):
+        print(f"\n신규 브랜드 {len(new_rows):,}개 → {new_rows['행'].min()}행부터 {new_rows['행'].max()}행까지 추가 "
+              f"(가맹점수 {NEW_RANGE[0]}~{NEW_RANGE[1]} 먼저 → 직영점수만 범위 안인 브랜드)")
+
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M")
     prev_path = os.path.join(config.OUTPUT_DIR, f"sync_preview_{stamp}.xlsx")
@@ -448,6 +762,10 @@ def main():
                      | report["중복 행"].notna()]
     with pd.ExcelWriter(prev_path) as w:
         changed.to_excel(w, sheet_name="바뀌는 행", index=False)
+        filled = report[report["값 채움·수정"].notna()][["행", "시트 가맹본부", "시트 브랜드", "값 채움·수정"]]
+        filled.to_excel(w, sheet_name="값 채움·수정", index=False)
+        if len(new_rows):
+            new_rows.to_excel(w, sheet_name="신규 브랜드", index=False)
         report.to_excel(w, sheet_name="전체", index=False)
     print(f"→ 미리보기: {prev_path}")
 

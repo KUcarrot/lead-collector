@@ -116,9 +116,14 @@ def domain_of(url):
     return host[4:] if host.startswith("www.") else host
 
 
+NEWS_DOMAIN = re.compile(r"news|ilbo|daily|times|press|media|journal|herald|economy|biz\.|tribune|sisa|ytn|kbs|mbc|sbs|jtbc")
+
+
 def is_blocked(url):
     d = domain_of(url)
-    return (not d) or any(d == b or d.endswith("." + b) for b in config.BLOCKED_DOMAINS)
+    if (not d) or any(d == b or d.endswith("." + b) for b in config.BLOCKED_DOMAINS):
+        return True
+    return bool(NEWS_DOMAIN.search(d.split(".")[0] if d.count(".") <= 1 else d.rsplit(".", 2)[0]))  # 언론사 사이트
 
 
 def root_url(url):

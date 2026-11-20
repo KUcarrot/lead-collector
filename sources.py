@@ -155,7 +155,7 @@ def fetch_brand_master(year, max_pages=None):
     hq = fetch_hq_info(year, max_pages)
     for r in rows:
         h = hq.get(str(r.get("hq_no") or ""), {})
-        for k in ("hq_name", "address", "homepage"):
+        for k in ("hq_name", "address", "homepage", "brand_cnt"):
             r[k] = r.get(k) or h.get(k)
     return rows
 
