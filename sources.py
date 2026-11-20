@@ -139,6 +139,13 @@ def _map_fields(rows, field_map):
     return out
 
 
+def fetch_brand_list(year, max_pages=None):
+    """브랜드 목록만 (본부 정보 조인 없음). 작년 데이터와 비교할 때 쓴다."""
+    api = config.BRAND_MASTER_API
+    return _map_fields(data_go_kr_get(api["url"], {api["year_param"]: year, **api["extra_params"]},
+                                      max_pages), api["fields"])
+
+
 def fetch_brand_master(year, max_pages=None):
     api = config.BRAND_MASTER_API
     _check_todo(api["year_param"], "BRAND_MASTER_API.year_param")

@@ -26,6 +26,7 @@ BRAND_MASTER_API = {
         "brand_no": "brandMnno",
         "hq_no": "jnghdqrtrsMnno",
         "hq_name": "corpNm",          # 응답에 본부 상호명이 바로 들어 있음
+        "brno": "brno",               # 사업자등록번호 — 회사 판별 키 (사명 변경·본부 이관 감지)
         "industry_l": "indutyLclasNm",
         "industry_m": "indutyMlsfcNm",
     },
@@ -103,6 +104,15 @@ OUTPUT_DIR = "output"
 # 구글 시트에 쓸 때 (선택). 서비스 계정 JSON 경로는 .env의 GOOGLE_SA_JSON
 GSHEET_SPREADSHEET_ID = ""          # 시트 URL의 /d/ 와 /edit 사이 문자열
 GSHEET_TAB_NAME = "리드DB(자동)"     # 영업 시트와 분리된 탭에만 씀
+
+# 영업 시트에 적힌 이름 → 공정위에 등록된 브랜드명 (표기가 달라 자동으로 못 찾는 경우만 추가)
+BRAND_ALIASES = {
+    "베스킨라빈스31": "배스킨라빈스",
+    "베스킨라빈스": "배스킨라빈스",
+}
+
+# sync_sheet.py 가 업데이트할 영업 시트 (gid = 탭)
+GSHEET_SALES_URL = "https://docs.google.com/spreadsheets/d/1mpVSPEMfr10NruQSeISrZ9pL_MsNaa40UMbovGwKGlg/edit?gid=1707981053"
 
 # 요청 간 대기(초). 공공 API·네이버 API 과호출 방지
 REQUEST_DELAY_SEC = 0.2

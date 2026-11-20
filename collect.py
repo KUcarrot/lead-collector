@@ -25,8 +25,10 @@ from existing_sheet import read_sales_sheet
 OUT_COLS = [
     "가맹본부(회사)", "브랜드", "홈페이지", "주소", "주소(대분류)", "업종",
     "매장수 (개)", "직영점수", "가맹점수",
-    # 관리용 컬럼
-    "브랜드관리번호", "가맹본부관리번호", "기준년도", "홈페이지_상태", "매칭방식",
+    # 본부·브랜드 변경 (작년 정보공개서 대비, 바뀐 경우만 채움)
+    "이전 가맹본부", "이전 브랜드",
+    # 관리용 컬럼 (사업자번호·브랜드관리번호 = 판별 키, 시트에서는 숨겨도 됨)
+    "사업자번호", "브랜드관리번호", "기준년도", "홈페이지_상태", "매칭방식",
     "변경내역", "최종확인일", "출처",
 ]
 
@@ -86,7 +88,7 @@ def cmd_probe(args):
 # run
 # ---------------------------------------------------------------------------
 
-def collect_one(brand, hq_hint, master_row, match_how, year, store_rows=None, homepage=True):
+def collect_one(brand, hq_hint, master_row, match_how, year, store_rows=None, homepage=True, prev_row=None):
     rec = {c: None for c in OUT_COLS}
     rec.update({"브랜드": brand, "기준년도": year, "매칭방식": match_how,
                 "최종확인일": dt.date.today().isoformat()})
@@ -97,7 +99,10 @@ def collect_one(brand, hq_hint, master_row, match_how, year, store_rows=None, ho
         rec["가맹본부(회사)"] = master_row.get("hq_name")
         rec["주소"] = master_row.get("address")
         rec["브랜드관리번호"] = master_row.get("brand_no")
-        rec["가맹본부관리번호"] = master_row.get("hq_no")
+        rec["사업자번호"] = T.fmt_brno(master_row.get("brno"))
+        rec.update(T.detect_changes(master_row, prev_row))
+        if rec["이전 브랜드"] and T.norm_brand(brand) == T.norm_brand(rec["이전 브랜드"]):
+            match_how = rec["매칭방식"] = f"{match_how}(이전 브랜드명)"
         src.append("공정위-마스터")
         if master_row.get("brand_no"):
             try:
@@ -257,7 +262,14 @@ def cmd_run(args):
     log(f"[1/4] 공정위 브랜드 마스터 수집 (기준년도 {year})")
     master = sources.fetch_brand_master(year)
     log(f"  → {len(master)}개 브랜드")
-    index = T.build_brand_index(master)
+    try:  # 작년 브랜드 목록: 사명 변경·본부 이관·브랜드명 변경 감지용
+        prev_list = sources.fetch_brand_list(year - 1)
+    except sources.ApiError as e:
+        log(f"  (작년 {year - 1} 브랜드 목록을 못 받아 변경 감지 생략: {e})")
+        prev_list = []
+    prev_by_no = {str(r["brand_no"]): r for r in prev_list if r.get("brand_no")}
+    log(f"  → 작년({year - 1}) {len(prev_by_no)}개 브랜드와 비교")
+    index = T.add_previous_names(T.build_brand_index(master), master, prev_by_no)
 
     targets = build_targets(args, master)
     log(f"[2/4] 수집 대상 {len(targets)}개")
@@ -272,7 +284,8 @@ def cmd_run(args):
     def work(item):
         i, (brand, hq_hint, _sheet_row) = item
         m, how = T.match_brand(brand, hq_hint, index)
-        rec = collect_one(brand, hq_hint, m, how, year, store_rows, homepage=not getattr(args, "no_homepage", False))
+        rec = collect_one(brand, hq_hint, m, how, year, store_rows, homepage=not getattr(args, "no_homepage", False),
+                          prev_row=prev_by_no.get(str((m or {}).get("brand_no"))))
         key = f"{rec['브랜드관리번호'] or ''}|{T.norm_brand(rec['브랜드'])}"
         rec["변경내역"] = T.diff_rows(rec, prev.get(key))
         if i % 100 == 0 or i == len(targets) or len(targets) <= 100:

@@ -6,7 +6,7 @@
 
 결과: output/verify_날짜_시간.xlsx
   - 요약: 컬럼별 일치/근접/불일치/한쪽만 있음 개수
-  - 비교: 영업 시트 행마다 [시트값 | 수집값 | 판정]  (초록=일치, 노랑=근접·확인, 빨강=불일치)
+  - 비교: 영업 시트 행마다 [시트값 | 수집값 | 판정]  (초록=일치, 노랑=근접·확인, 빨강=불일치, 보라=변경됨)
   - 미매칭: 수집 결과에서 못 찾은 영업 시트 행
 """
 
@@ -27,6 +27,20 @@ COLS = ["가맹본부(회사)", "브랜드", "홈페이지", "주소", "주소(�
         "매장수 (개)", "직영점수", "가맹점수"]
 
 OK, NEAR, BAD, ONLY_SHEET, ONLY_NEW, EMPTY = "일치", "근접", "불일치", "시트에만", "수집에만", "-"
+CHANGED = "변경됨"  # 시트 값이 공정위의 '이전 가맹본부'/'이전 브랜드'와 같음 → 오류가 아니라 사명 변경·본부 이관·브랜드명 변경
+
+
+def changed_since(col, sheet_val, row):
+    """시트 값이 작년 이름(이전 가맹본부/이전 브랜드)과 같으면 True."""
+    if row is None or empty(sheet_val):
+        return False
+    if col == "가맹본부(회사)" and not empty(row.get("이전 가맹본부")):
+        old = re.sub(r"\s*\([\d-]+\)$", "", str(row["이전 가맹본부"]))  # 끝의 (사업자번호) 제거
+        a, b = T.norm_brand(sheet_val), T.norm_brand(old)
+        return bool(a and b and (a == b or a in b or b in a))
+    if col == "브랜드" and not empty(row.get("이전 브랜드")):
+        return T.norm_brand(sheet_val) == T.norm_brand(row["이전 브랜드"])
+    return False
 
 SIDO = {
     "서울": "서울특별시", "부산": "부산광역시", "대구": "대구광역시", "인천": "인천광역시",
@@ -146,7 +160,10 @@ def main():
                 v = None if m is None else m.get(c)
                 rec[f"{c} | 시트"] = None if empty(a) else a
                 rec[f"{c} | 수집"] = None if empty(v) else v
-                rec[f"{c} | 판정"] = "-" if m is None else judge(c, a, v)
+                j = "-" if m is None else judge(c, a, v)
+                if j in (NEAR, BAD) and changed_since(c, a, m):
+                    j = CHANGED
+                rec[f"{c} | 판정"] = j
             rows.append(rec)
 
     cmp_df = pd.DataFrame(rows)
@@ -154,16 +171,18 @@ def main():
     summ = []
     for c in COLS:
         vc = matched[f"{c} | 판정"].value_counts()
-        both = vc.get(OK, 0) + vc.get(NEAR, 0) + vc.get(BAD, 0)
-        summ.append({"컬럼": c, OK: vc.get(OK, 0), NEAR: vc.get(NEAR, 0), BAD: vc.get(BAD, 0),
+        both = vc.get(OK, 0) + vc.get(NEAR, 0) + vc.get(BAD, 0) + vc.get(CHANGED, 0)
+        summ.append({"컬럼": c, OK: vc.get(OK, 0), NEAR: vc.get(NEAR, 0), BAD: vc.get(BAD, 0), CHANGED: vc.get(CHANGED, 0),
                      ONLY_SHEET: vc.get(ONLY_SHEET, 0), ONLY_NEW: vc.get(ONLY_NEW, 0),
                      "일치율(둘 다 있을 때)": f"{vc.get(OK, 0) / both:.0%}" if both else "-",
-                     "일치+근접": f"{(vc.get(OK, 0) + vc.get(NEAR, 0)) / both:.0%}" if both else "-"})
+                     "일치+변경됨": f"{(vc.get(OK, 0) + vc.get(CHANGED, 0)) / both:.0%}" if both else "-",
+                     "일치+근접+변경됨": f"{(vc.get(OK, 0) + vc.get(NEAR, 0) + vc.get(CHANGED, 0)) / both:.0%}" if both else "-"})
     summ_df = pd.DataFrame(summ)
 
     head = pd.DataFrame([
         {"컬럼": f"영업 시트 비교 대상 {len(cmp_df)}건 (브랜드 여러 개인 행은 나눠서)"},
         {"컬럼": f"수집 결과에서 찾음 {len(matched)}건 / 못 찾음 {len(missing)}건"},
+        {"컬럼": "변경됨 = 시트 값이 공정위의 작년 이름(이전 가맹본부·이전 브랜드)과 같음 → 시트를 새 이름으로 업데이트하면 됨"},
         {"컬럼": "판정 기준: 매장수 ±10% 이내=근접 / 홈페이지는 도메인 비교 / 주소는 시도·시군구·도로명 비교(시·구만 같으면 근접)"},
         {"컬럼": "업종은 분류 체계가 달라 포함 관계만 보고, 다르면 '근접'(확인용)으로 표시"},
         {"컬럼": ""},
@@ -177,7 +196,8 @@ def main():
         cmp_df.to_excel(w, sheet_name="비교", index=False)
         pd.DataFrame(missing).to_excel(w, sheet_name="미매칭", index=False)
 
-        fills = {OK: "C6EFCE", NEAR: "FFEB9C", BAD: "FFC7CE", ONLY_SHEET: "F2F2F2", ONLY_NEW: "DDEBF7"}
+        fills = {OK: "C6EFCE", NEAR: "FFEB9C", BAD: "FFC7CE", ONLY_SHEET: "F2F2F2", ONLY_NEW: "DDEBF7",
+                 CHANGED: "E4DFEC"}
         ws = w.sheets["비교"]
         hdr = [c.value for c in ws[1]]
         for ci, name in enumerate(hdr, 1):

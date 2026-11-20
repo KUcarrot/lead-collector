@@ -200,6 +200,52 @@ def match_brand(brand, hq, index, fuzzy_cutoff=0.88):
 
 
 # ---------------------------------------------------------------------------
+# 작년 대비 사명 변경 · 본부 이관 · 브랜드명 변경
+# ---------------------------------------------------------------------------
+
+def fmt_brno(brno):
+    """'2148881745' → '214-88-81745'"""
+    d = re.sub(r"\D", "", str(brno or ""))
+    return f"{d[:3]}-{d[3:5]}-{d[5:]}" if len(d) == 10 else (str(brno) if brno else None)
+
+
+def _same_company_name(a, b):
+    """괄호 속 영문 병기·법인 표기 차이는 같은 이름으로 본다. 예) (주)큐아이그룹(Qi-group) = (주)큐아이그룹"""
+    return norm_brand(a) == norm_brand(b)
+
+
+def detect_changes(cur, prev):
+    """
+    cur, prev: 같은 브랜드관리번호의 올해/작년 브랜드 행 (brand_name, hq_name, brno)
+    반환: {"이전 가맹본부": "(주)바탕 (214-88-81745)" or None, "이전 브랜드": "따봉찜닭" or None}
+      - 사업자번호가 다르면 본부 이관 → 이전 가맹본부 기록
+      - 사업자번호가 같고 회사명이 다르면 사명 변경 → 이전 가맹본부 기록
+      - 브랜드명이 다르면 → 이전 브랜드 기록
+    """
+    out = {"이전 가맹본부": None, "이전 브랜드": None}
+    if not prev:
+        return out
+    moved = prev.get("brno") and cur.get("brno") and str(prev["brno"]) != str(cur["brno"])
+    renamed = not _same_company_name(prev.get("hq_name"), cur.get("hq_name"))
+    if moved or renamed:
+        out["이전 가맹본부"] = f"{prev.get('hq_name')} ({fmt_brno(prev.get('brno'))})"
+    if norm_brand(prev.get("brand_name")) != norm_brand(cur.get("brand_name")):
+        out["이전 브랜드"] = prev.get("brand_name")
+    return out
+
+
+def add_previous_names(index, master_rows, prev_by_no):
+    """영업 시트에 옛 브랜드명이 적혀 있어도 찾을 수 있게, 작년 브랜드명 → 올해 행을 색인에 추가."""
+    for r in master_rows:
+        p = prev_by_no.get(str(r.get("brand_no")))
+        if p and norm_brand(p.get("brand_name")) != norm_brand(r.get("brand_name")):
+            for key in {norm_brand(p.get("brand_name")), norm_brand(p.get("brand_name"), drop_paren=False)}:
+                if key and key not in index:
+                    index[key] = [r]
+    return index
+
+
+# ---------------------------------------------------------------------------
 # 3개월 재수집 시 변경 감지
 # ---------------------------------------------------------------------------
 

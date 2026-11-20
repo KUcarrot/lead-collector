@@ -46,6 +46,25 @@ def test_units():
     assert T.match_brand("달콤.엔(Dal.Komm.N)", "", idx)[0]["brand_no"] == "B2"
     assert T.match_brand("없는브랜드", "", idx)[1] == "매칭실패"
 
+    # 작년 대비 변경 감지
+    assert T.fmt_brno("2148881745") == "214-88-81745"
+    cur = {"brand_name": "양촌리 돈가스", "hq_name": "(주)럭키초이스", "brno": "4438703277"}
+    moved = T.detect_changes(cur, {"brand_name": "양촌리 돈가스", "hq_name": "(주)바탕", "brno": "2148881745"})
+    assert moved == {"이전 가맹본부": "(주)바탕 (214-88-81745)", "이전 브랜드": None}, moved
+    renamed = T.detect_changes({"brand_name": "연남물갈비", "hq_name": "(주)퍼팩트폼", "brno": "1"},
+                               {"brand_name": "연남물갈비", "hq_name": "(주)티에스케이패밀리", "brno": "1"})
+    assert renamed["이전 가맹본부"].startswith("(주)티에스케이패밀리")
+    same = T.detect_changes({"brand_name": "역전의 찜닭", "hq_name": "(주)큐아이그룹", "brno": "1"},
+                            {"brand_name": "역전의 찜닭", "hq_name": "(주)큐아이그룹(Qi-group)", "brno": "1"})
+    assert same == {"이전 가맹본부": None, "이전 브랜드": None}, same  # 표기 차이는 변경 아님
+    rebrand = T.detect_changes({"brand_name": "솥뚜껑이닭", "hq_name": "A", "brno": "1"},
+                               {"brand_name": "따봉찜닭", "hq_name": "A", "brno": "1"})
+    assert rebrand == {"이전 가맹본부": None, "이전 브랜드": "따봉찜닭"}
+    assert T.detect_changes(cur, None) == {"이전 가맹본부": None, "이전 브랜드": None}
+    m = [{"brand_name": "솥뚜껑이닭", "brand_no": "B9"}]
+    ix = T.add_previous_names(T.build_brand_index(m), m, {"B9": {"brand_name": "따봉찜닭"}})
+    assert T.match_brand("따봉찜닭", "", ix)[0]["brand_no"] == "B9"  # 옛 브랜드명으로도 찾음
+
     assert T.diff_rows({"가맹점수": 160}, {"가맹점수": "150"}) == "가맹점수: 150 → 160"
     assert T.diff_rows({"가맹점수": 150}, {"가맹점수": "150"}) == ""
 
@@ -83,6 +102,7 @@ def test_flow(xlsx):
                                 "total_cnt": "", "industry_l": "외식", "industry_m": "기타"}]
 
     sources.fetch_brand_master = lambda year, max_pages=None: fake_master
+    sources.fetch_brand_list = lambda year, max_pages=None: []  # 작년 데이터 없음
     sources.fetch_store_counts = lambda year, no: fake_counts.get(no, [])
     sources.naver_local = lambda q: [{"title": q, "link": f"https://www.{abs(hash(q)) % 9999}.co.kr/"}]
     sources.naver_webkr = lambda q: []
