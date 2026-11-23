@@ -10,7 +10,7 @@ lead-collector가 모은 리드의 홈페이지에서 담당자·전화·이메�
 
 ## 사용법
 ```bash
-python find_contacts.py leads_latest.csv        # lead-collector 결과 CSV를 그대로 입력
+python find_contacts.py output/leads_latest.csv   # lead-collector 결과 CSV를 그대로 입력 (한글 컬럼 홈페이지·가맹본부(회사)·브랜드 또는 url·company·brand)
 ```
 - 입력 CSV의 `가맹본부(회사)`, `브랜드`, `홈페이지` 외 컬럼(브랜드관리번호·사업자번호 등)은
   결과에 컬럼명 그대로 따라붙는다 → 시트 매칭은 브랜드관리번호로 바로 가능

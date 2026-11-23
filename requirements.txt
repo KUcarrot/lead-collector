@@ -3,3 +3,5 @@ pandas>=2.0
 openpyxl>=3.1
 python-dotenv>=1.0
 gspread>=6.0   # 구글 시트 업로드할 때만 필요
+beautifulsoup4>=4.12   # find_contacts.py
+playwright>=1.40       # find_contacts.py 자바스크립트 사이트 렌더링 (설치 후 'python -m playwright install chromium')

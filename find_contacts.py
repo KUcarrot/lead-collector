@@ -269,6 +269,24 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
     return rec
 
 
+# 입력 CSV 컬럼: 영문(url/company/brand) 또는 lead-collector 결과의 한글 컬럼 둘 다 받는다
+COL_URL = ("url", "홈페이지")
+COL_COMPANY = ("company", "가맹본부(회사)")
+COL_BRAND = ("brand", "브랜드")
+
+
+def pick(r: dict, names: tuple) -> str:
+    for n in names:
+        v = (r.get(n) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def safe_name(s: str) -> str:
+    return re.sub(r'[\\/:*?"<>|]', "_", s).strip() or "unknown"
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
@@ -276,19 +294,31 @@ def main():
     infile = pathlib.Path(sys.argv[1])
     outdir = pathlib.Path("output"); outdir.mkdir(exist_ok=True)
     rows = list(csv.DictReader(open(infile, encoding="utf-8-sig")))
-    summary = []
+    cols = set(rows[0].keys()) if rows else set()
+    if not cols & set(COL_URL):
+        sys.exit(f"입력 CSV에 홈페이지 컬럼이 없습니다 ({' 또는 '.join(COL_URL)} 필요). 현재 컬럼: {sorted(cols)}")
+    skip_cols = {c.lower() for c in COL_URL + COL_COMPANY + COL_BRAND}
+    summary, done, n_skip = [], {}, 0
     for r in rows:
-        url = (r.get("url") or "").strip()
+        url = pick(r, COL_URL)
         if not url:
+            n_skip += 1
             continue
-        rec = find_company(url, r.get("company", ""), r.get("brand", ""))
-        (outdir / f"{rec['company']}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+        company, brand = pick(r, COL_COMPANY), pick(r, COL_BRAND)
+        key = url.lower().rstrip("/")
+        if key in done:   # 같은 본부의 여러 브랜드가 같은 홈페이지를 쓰면 한 번만 방문
+            rec = dict(done[key], brand=brand)
+        else:
+            rec = find_company(url, company, brand)
+            done[key] = rec
+        # 상세 근거 파일: 브랜드관리번호가 있으면 그걸로 (회사명이 같아도 덮어쓰지 않게)
+        fname = safe_name((r.get("브랜드관리번호") or "").strip() or f"{rec['company']}_{brand}")
+        (outdir / f"{fname}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
         # 시트 반영용 8컬럼 (sheet-column-spec.md 스펙)
         src_urls = sorted({s.get("url", "") for e in rec["emails"] if isinstance(e.get("source"), dict) and e["source"].get("url")} |
                           {rec.get("url", "")})
-        # 입력 CSV의 회사명·브랜드·URL 외 남는 컬럼(관리번호 등)은 컬럼명 그대로 결과에 따라붙임
-        passthrough = {k: (r.get(k) or "").strip() for k in r.keys()
-                       if k and k.strip().lower() not in ("company", "brand", "url", "가맹본부(회사)", "브랜드", "홈페이지") and (r.get(k) or "").strip()} 
+        # 입력 CSV의 회사명·브랜드·URL 외 컬럼(관리번호 등)은 컬럼명 그대로 결과에 따라붙임 (빈 값도 유지)
+        passthrough = {k: (r.get(k) or "").strip() for k in r.keys() if k and k.strip().lower() not in skip_cols}
         summary.append({
             "자동화_상태": {"ok": "ok", "no_contact_found": "no_contact", "blocked_or_spa": "blocked"}.get(rec["status"], rec["status"]),
             "자동화_전화": "; ".join(rec["phones"][:3]),
@@ -299,16 +329,20 @@ def main():
             "자동화_출처": "; ".join(u for u in src_urls if u)[:300],
             "자동화_실행일": datetime.date.today().isoformat(),
             # 내부용 (시트 미반영, 연동 참고)
-            "company": rec["company"], "method": rec["method"],
+            "company": rec["company"], "brand": brand, "method": rec["method"],
             "dual_role": (rec["officer"] or {}).get("dual_role", ""), "ceo": rec.get("ceo"),
             **passthrough,
         })
-        print(f"[{rec['status']}] {rec['company']} method={rec['method']} emails={len(rec['emails'])} officer={rec['officer'] and rec['officer']['name']}")
-    if summary:
-        with open(outdir / "summary.csv", "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.DictWriter(f, fieldnames=summary[0].keys())
-            w.writeheader(); w.writerows(summary)
-        print(f"\n완료: {len(summary)}곳 → output/summary.csv")
+        print(f"[{rec['status']}] {rec['company']} / {brand} method={rec['method']} emails={len(rec['emails'])} officer={rec['officer'] and rec['officer']['name']}")
+    if n_skip:
+        print(f"(홈페이지가 비어 있어 건너뛴 행: {n_skip}개)")
+    if not summary:
+        sys.exit("처리한 행이 없습니다. 입력 CSV의 홈페이지 컬럼에 값이 있는지 확인하세요.")
+    fields = list(dict.fromkeys(k for s_ in summary for k in s_))   # 모든 행의 컬럼을 합침 (첫 행에 없는 컬럼도 포함)
+    with open(outdir / "summary.csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=fields, restval="")
+        w.writeheader(); w.writerows(summary)
+    print(f"\n완료: {len(summary)}곳 (방문 {len(done)}곳) → output/summary.csv")
 
 
 if __name__ == "__main__":
