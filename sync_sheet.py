@@ -8,6 +8,7 @@
   - 홈페이지·주소·주소(대분류)·업종·브랜드수·매장수·직영점수·가맹점수: 빈 칸은 채우고 공정위와 다르면 수정
     (주소를 바꾸면 원래 주소는 주소 오른쪽 '변경이전주소' 열에. 홈페이지는 빈 칸만 채움)
   - 시트에 없는 브랜드 중 가맹점수 또는 직영점수 20~100개를 마지막 행 다음부터 추가 (--new-limit 로 개수 제한)
+  - --contacts output/summary.csv: find_contacts.py 결과로 담당자·직책·부서·담당자연락처의 빈 칸만 채움 (보라 배경)
 
 안전장치
   - 기본은 '미리보기'만 (시트를 바꾸지 않음) → output/sync_preview_*.xlsx 에 바뀔 내용 목록
@@ -52,6 +53,8 @@ FIELDS = [
     ("직영점수", "직영점수", "brand", "int"),
     ("가맹점수", "가맹점수", "brand", "int"),
 ]
+AUTO_COLOR = "B4A7D6"            # 담당자 정보를 자동으로 채운 칸 배경 (보라) — 사람이 확인 전
+CONTACT_COLS = ["담당자", "직책", "부서", "담당자연락처"]   # find_contacts.py 결과로 '빈 칸만' 채움 (이메일은 자동 기입 안 함)
 PREV_ADDR = "변경이전주소"        # 주소를 공정위 기준으로 바꿀 때 원래 주소를 남기는 컬럼 (주소 바로 오른쪽)
 
 # 신규 브랜드 행에 넣는 고정값
@@ -241,6 +244,10 @@ def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=Fa
     c = {n: col["NEW:" + n] for n in NEW_COLS}
 
     by_brand, by_hq = build_index(leads)
+    by_id = {}   # 공정위 목록에 같은 브랜드관리번호가 여러 행으로 오는 경우가 있어 목록으로 보관
+    for r in leads.to_dict("records"):
+        if not empty(r.get("브랜드관리번호")):
+            by_id.setdefault(str(r["브랜드관리번호"]), []).append(r)
     strike_on = strike
     dup_groups = {}              # 브랜드(관리번호 또는 이름) → 그 브랜드가 적힌 행들
     get = lambda row, ci: row[ci - 1] if ci - 1 < len(row) else ""
@@ -272,7 +279,20 @@ def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=Fa
                 strike = True if strike_no_brand else None
         else:
             found, none, ambiguous = [], [], []
-            for b in brands:
+            # 이미 브랜드관리번호가 적힌 행은 이름이 아니라 번호로 찾는다
+            # (쉼표가 든 브랜드명 '오늘,와인한잔', 같은 이름의 다른 브랜드 '점프셈교실(공부방)' 등을 잘못 쪼개거나 섞지 않게)
+            ids = [x.strip() for x in str(get(row, c["브랜드관리번호"]) or "").split(",") if x.strip()]
+            cands = by_id.get(ids[0], []) if len(ids) == 1 else []
+            # 번호로 찾는 건 칸 전체가 그 브랜드 하나일 때만 (한 칸에 여러 브랜드면 이름으로)
+            if cands and (len(brands) == 1 or any(T.norm_brand(x["브랜드"]) == T.norm_brand(brand_cell) for x in cands)):
+                if len(cands) > 1:   # 같은 번호가 여러 본부에 → 시트 본부와 맞는 것, 없으면 확인필요
+                    hit = [x for x in cands if same_hq(hq_cell, x["가맹본부(회사)"])]
+                    cands = hit[:1] if hit else []
+                if cands:
+                    brands = [brand_cell]
+                    found = [(brand_cell, cands[0])]
+                    row_keys.add(f"ID:{ids[0]}")
+            for b in ([] if found else brands):
                 r, st = find_brand(b, hq_cell, by_brand)
                 (found if st == "ok" else none if st == "none" else ambiguous).append((b, r))
                 row_keys.add(f"ID:{r['브랜드관리번호']}" if st == "ok" else f"NM:{T.norm_brand(b)}")
@@ -373,6 +393,8 @@ def plan(values, leads, strike_no_brand=False, prev_names=frozenset(), strike=Fa
                     st += f" (공정위 없음: {', '.join(b for b, _ in none)})"
                 if ambiguous:
                     st += f" (확인필요: {', '.join(b for b, _ in ambiguous)})"
+                if st == ST_OK and prev_status.startswith("신규 추가"):
+                    st = prev_status   # 신규로 추가된 행은 바뀐 게 없으면 '신규 추가' 표시를 유지
                 out["공정위 확인"] = st
                 strike = False if prev_status.startswith(ST_NONE) else None  # 이 도구가 그은 줄만 푼다
 
@@ -441,12 +463,76 @@ def ensure_prev_addr_col(values):
     return out, at
 
 
+def plan_contacts(values, layout, contacts):
+    """find_contacts.py 결과(summary.csv)를 브랜드관리번호로 붙여 담당자·직책·부서·담당자연락처의 빈 칸을 채운다.
+    채운 칸은 보라 배경. 사람이 입력해 둔 칸은 절대 덮어쓰지 않는다."""
+    hdr = {}
+    for hr in HEADER_ROWS:
+        for ci, v in enumerate(values[hr - 1] if hr - 1 < len(values) else []):
+            for label in CONTACT_COLS:
+                if clean(v) == clean(label) and label not in hdr:
+                    hdr[label] = ci + 1
+    c_id = layout["col"]["NEW:브랜드관리번호"]
+    by_id = {}
+    for r in contacts.to_dict("records"):
+        if not empty(r.get("브랜드관리번호")):
+            by_id.setdefault(str(r["브랜드관리번호"]).strip(), r)
+    actions, notes = [], []
+    get = lambda row, ci: row[ci - 1] if ci and ci - 1 < len(row) else ""
+    for ri in range(max(HEADER_ROWS) + 1, len(values) + 1):
+        row = values[ri - 1]
+        ids = [x.strip() for x in str(get(row, c_id) or "").split(",") if x.strip()]
+        rec = next((by_id[i] for i in ids if i in by_id), None)
+        if not rec:
+            continue
+        officer = str(rec.get("자동화_책임자") or "").strip()
+        m = re.match(r"^(.*?)\s*(?:\((.*)\))?$", officer)
+        name, title = (m.group(1).strip(), (m.group(2) or "").strip()) if officer else ("", "")
+        phone = str(rec.get("자동화_전화") or "").split(";")[0].strip()
+        found = {"담당자": name, "직책": title, "부서": str(rec.get("자동화_부서") or "").strip(), "담당자연락처": phone}
+        wrote = []
+        for label, val in found.items():
+            ci = hdr.get(label)
+            if not ci or empty(val) or not blank(get(row, ci)):
+                continue   # 값이 없거나, 이미 사람이 입력한 칸
+            actions += [("set", ri, ci, val), ("fill", ri, ci, AUTO_COLOR)]
+            wrote.append(f"{label}={val}")
+        if wrote:
+            notes.append({"행": ri, "브랜드": get(row, layout["col"]["브랜드"]), "자동 기입": ", ".join(wrote),
+                          "자동화_상태": rec.get("자동화_상태"), "출처": rec.get("자동화_출처")})
+    return actions, pd.DataFrame(notes)
+
+
+def export_contact_targets(values, path):
+    """담당자·직책·부서·담당자연락처·담당자이메일이 모두 비어 있고 홈페이지가 있는 행 → find_contacts.py 입력 CSV"""
+    col = {}
+    for hr in HEADER_ROWS:
+        for ci, v in enumerate(values[hr - 1] if hr - 1 < len(values) else []):
+            for label in CONTACT_COLS + ["담당자이메일", "홈페이지", "가맹본부(회사)", "브랜드", "브랜드관리번호", "사업자번호"]:
+                if clean(v) == clean(label) and label not in col:
+                    col[label] = ci
+    get = lambda row, k: str(row[col[k]]).strip() if k in col and col[k] < len(row) else ""
+    out = []
+    for ri in range(max(HEADER_ROWS) + 1, len(values) + 1):
+        row = values[ri - 1]
+        if not get(row, "홈페이지") or blank(get(row, "홈페이지")) or not get(row, "브랜드관리번호"):
+            continue
+        if any(not blank(get(row, k)) for k in CONTACT_COLS + ["담당자이메일"]):
+            continue   # 담당자 정보가 하나라도 있으면 사람이 이미 확보한 행
+        out.append({"홈페이지": get(row, "홈페이지"), "가맹본부(회사)": get(row, "가맹본부(회사)"), "브랜드": get(row, "브랜드"),
+                    "브랜드관리번호": get(row, "브랜드관리번호").split(",")[0].strip(),
+                    "사업자번호": get(row, "사업자번호"), "시트 행": ri})
+    pd.DataFrame(out).to_csv(path, index=False, encoding="utf-8-sig")
+    print(f"담당자 탐색 대상 {len(out):,}행 → {path}")
+
+
 def new_brand_candidates(leads, present_ids, limit=None):
     """시트에 없는 브랜드 중 가맹점수 또는 직영점수가 NEW_RANGE 안인 것 (가맹점수 범위 안인 것 먼저, 그 안에선 많은 순)"""
     lo, hi = NEW_RANGE
     f = pd.to_numeric(leads["가맹점수"], errors="coerce")
     d = pd.to_numeric(leads["직영점수"], errors="coerce")
     cand = leads[(f.between(lo, hi) | d.between(lo, hi)) & ~leads["브랜드관리번호"].isin(present_ids)].copy()
+    cand = cand.drop_duplicates("브랜드관리번호")   # 공정위 목록의 같은 번호 중복 행은 한 번만 추가
     cand["_f"], cand["_d"] = f, d
     cand["_in"] = f.between(lo, hi)   # 가맹점수가 범위 안인 브랜드를 먼저, 직영점수만 범위 안인 건 뒤에
     cand = cand.sort_values(["_in", "_f", "_d"], ascending=False)
@@ -554,12 +640,24 @@ def open_gsheet(url):
     return sh, ws
 
 
+def keep_latest_backup(sh, prefix, keep_id):
+    """백업 탭은 가장 최근 1개만 남기고 숨긴다 (이 도구가 만든 '…_백업_월일_시분' 탭만 대상)."""
+    reqs = [{"updateSheetProperties": {"properties": {"sheetId": keep_id, "hidden": True}, "fields": "hidden"}}]
+    old = [w for w in sh.worksheets(exclude_hidden=False) if w.title.startswith(prefix) and w.id != keep_id]
+    reqs += [{"deleteSheet": {"sheetId": w.id}} for w in old]
+    sh.batch_update({"requests": reqs})
+    if old:
+        print(f"  이전 백업 탭 {len(old)}개 삭제: {', '.join(w.title.replace(prefix, '') for w in old)}")
+
+
 def apply_gsheet(sh, ws, actions, layout):
     from gspread.utils import rowcol_to_a1
     stamp = dt.datetime.now().strftime("%m%d_%H%M")
-    backup = f"{ws.title[:60]}_백업_{stamp}"
-    sh.duplicate_sheet(ws.id, new_sheet_name=backup)
-    print(f"  백업 탭 만듦: {backup}")
+    prefix = f"{ws.title[:60]}_백업_"
+    backup = f"{prefix}{stamp}"
+    new_ws = sh.duplicate_sheet(ws.id, new_sheet_name=backup)
+    print(f"  백업 탭 만듦: {backup} (숨김)")
+    keep_latest_backup(sh, prefix, new_ws.id)
     if layout.get("insert_at"):   # '변경이전주소' 열 끼워 넣기 (주소 열 서식 상속) + 머리글 2~4행 병합
         c0 = layout["insert_at"] - 1
         sh.batch_update({"requests": [
@@ -679,6 +777,10 @@ def main():
     ap.add_argument("--new-limit", type=int, help="신규 브랜드 최대 개수 (기본: 기준에 맞는 전부)")
     ap.add_argument("--no-naver", action="store_true", help="홈페이지를 네이버로 찾지 않음 (공정위 등록 홈페이지만)")
     ap.add_argument("--addr-fill-only", action="store_true", help="주소는 빈 칸만 채우고 기존 주소는 바꾸지 않음")
+    ap.add_argument("--export-contact-targets", metavar="CSV",
+                    help="담당자 5칸이 모두 비어 있고 홈페이지가 있는 행을 CSV로 저장하고 끝냄 (find_contacts.py 입력용)")
+    ap.add_argument("--only-contacts", action="store_true", help="--contacts 와 함께: 담당자 칸만 쓰고 다른 변경은 하지 않음")
+    ap.add_argument("--contacts", help="find_contacts.py 결과 csv (예: output/summary.csv) → 담당자·직책·부서·담당자연락처 빈 칸 채움 (보라 배경)")
     args = ap.parse_args()
 
     leads_path = args.leads or max(glob.glob(os.path.join(config.OUTPUT_DIR, "leads_*.csv")), key=os.path.getmtime)
@@ -697,6 +799,9 @@ def main():
         sh, ws = open_gsheet(args.url)
         values, sheet_title = ws.get_all_values(), ws.title
     print(f"영업 시트: {sheet_title} ({len(values):,}행)")
+    if args.export_contact_targets:
+        export_contact_targets(values, args.export_contact_targets)
+        return
     values, insert_at = ensure_prev_addr_col(values)
     if insert_at:
         from gspread.utils import rowcol_to_a1
@@ -732,6 +837,10 @@ def main():
         actions = [a for a in actions if not (a[0] == "set" and a[2] in fill_cols)]
     new_actions, new_rows = plan_new_rows(cand, layout, naver_home) if len(cand) else ([], pd.DataFrame())
     actions += new_actions
+    contact_notes = pd.DataFrame()
+    if args.contacts:
+        c_actions, contact_notes = plan_contacts(values, layout, pd.read_csv(args.contacts, dtype=str))
+        actions = c_actions if args.only_contacts else actions + c_actions
     if insert_at:
         actions.insert(0, ("header", min(HEADER_ROWS), insert_at, PREV_ADDR))
     layout["insert_at"] = insert_at
@@ -755,6 +864,9 @@ def main():
         print(f"\n신규 브랜드 {len(new_rows):,}개 → {new_rows['행'].min()}행부터 {new_rows['행'].max()}행까지 추가 "
               f"(가맹점수 {NEW_RANGE[0]}~{NEW_RANGE[1]} 먼저 → 직영점수만 범위 안인 브랜드)")
 
+    if args.contacts:
+        print(f"\n담당자 자동 기입 {len(contact_notes)}행 (빈 칸만, 보라 배경). 담당자이메일은 자동 기입하지 않음")
+
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M")
     prev_path = os.path.join(config.OUTPUT_DIR, f"sync_preview_{stamp}.xlsx")
@@ -766,6 +878,8 @@ def main():
         filled.to_excel(w, sheet_name="값 채움·수정", index=False)
         if len(new_rows):
             new_rows.to_excel(w, sheet_name="신규 브랜드", index=False)
+        if len(contact_notes):
+            contact_notes.to_excel(w, sheet_name="담당자 자동 기입", index=False)
         report.to_excel(w, sheet_name="전체", index=False)
     print(f"→ 미리보기: {prev_path}")
 

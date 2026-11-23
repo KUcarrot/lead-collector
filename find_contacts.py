@@ -26,6 +26,8 @@ NEWS_DOMAINS = {"beyondpost.co.kr", "mt.co.kr", "yna.co.kr", "hankyung.com", "ch
 PRIVACY_PATH_HINTS = ("privacy", "policy", "personal")
 PHONE_RE = re.compile(r"(?:02|031|032|033|041|042|043|044|050\d|051|052|053|054|055|061|062|063|064|070|15\d\d|16\d\d|18\d\d)-?\d{3,4}-?\d{4}|1566-?\d{4}|1677-?\d{4}|1800-?\d{4}|1522-?\d{4}|1644-?\d{4}")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+# --no-email: 이메일 주소는 아예 읽지 않음 (자식 프로세스에도 전달되도록 환경변수로)
+NO_EMAIL = os.environ.get("FIND_CONTACTS_NO_EMAIL") == "1"
 
 
 def normalize_url(url: str) -> list[str]:
@@ -92,7 +94,7 @@ def parse_page(html: str, base_url: str) -> dict:
 
     seen_em = set()
     seen_ex = set()
-    for em in EMAIL_RE.findall(ftext) + EMAIL_RE.findall(body_text):
+    for em in ([] if NO_EMAIL else EMAIL_RE.findall(ftext) + EMAIL_RE.findall(body_text)):
         e = em.lower()
         dom = e.split("@")[1]
         if dom in PERSONAL_EMAIL_DOMAINS or dom in NEWS_DOMAINS:
@@ -288,16 +290,43 @@ def safe_name(s: str) -> str:
 
 
 def main():
-    if len(sys.argv) < 2:
-        print(__doc__)
-        sys.exit("사용법: python find_contacts.py companies.csv")
-    infile = pathlib.Path(sys.argv[1])
+    import argparse
+    ap = argparse.ArgumentParser(description="프랜차이즈 본사 컨택 입구 자동 탐색기")
+    ap.add_argument("infile", help="입력 CSV (lead-collector 결과 또는 url/company/brand 컬럼)")
+    ap.add_argument("--no-email", action="store_true", help="이메일 주소는 읽지 않음 (전화·책임자·문의 폼만)")
+    ap.add_argument("--workers", type=int, default=1, help="동시에 방문할 사이트 수 (기본 1)")
+    args = ap.parse_args()
+    if args.no_email:
+        os.environ["FIND_CONTACTS_NO_EMAIL"] = "1"
+        global NO_EMAIL
+        NO_EMAIL = True
+    infile = pathlib.Path(args.infile)
     outdir = pathlib.Path("output"); outdir.mkdir(exist_ok=True)
     rows = list(csv.DictReader(open(infile, encoding="utf-8-sig")))
     cols = set(rows[0].keys()) if rows else set()
     if not cols & set(COL_URL):
         sys.exit(f"입력 CSV에 홈페이지 컬럼이 없습니다 ({' 또는 '.join(COL_URL)} 필요). 현재 컬럼: {sorted(cols)}")
     skip_cols = {c.lower() for c in COL_URL + COL_COMPANY + COL_BRAND}
+    pre = {}   # --workers > 1: 고유 홈페이지를 먼저 병렬로 방문
+    if args.workers > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        jobs = {}
+        for r in rows:
+            u = pick(r, COL_URL)
+            if u:
+                jobs.setdefault(u.lower().rstrip("/"), (u, pick(r, COL_COMPANY), pick(r, COL_BRAND)))
+        print(f"고유 홈페이지 {len(jobs):,}곳을 {args.workers}개씩 동시에 방문합니다" + (" (이메일 제외)" if NO_EMAIL else ""), flush=True)
+        with ProcessPoolExecutor(max_workers=args.workers) as ex:
+            futs = {k: ex.submit(find_company, *v) for k, v in jobs.items()}
+            for i, (k, f_) in enumerate(futs.items(), 1):
+                try:
+                    pre[k] = f_.result()
+                except Exception as e:  # noqa: BLE001
+                    u, c_, b_ = jobs[k]
+                    pre[k] = {"company": c_, "brand": b_, "url": u, "emails": [], "phones": [], "officer": None,
+                              "form_links": [], "ceo": None, "biz_no": None, "method": None, "status": f"error: {e}"[:80]}
+                if i % 50 == 0:
+                    print(f"  … {i:,}/{len(jobs):,}", flush=True)
     summary, done, n_skip = [], {}, 0
     for r in rows:
         url = pick(r, COL_URL)
@@ -306,11 +335,9 @@ def main():
             continue
         company, brand = pick(r, COL_COMPANY), pick(r, COL_BRAND)
         key = url.lower().rstrip("/")
-        if key in done:   # 같은 본부의 여러 브랜드가 같은 홈페이지를 쓰면 한 번만 방문
-            rec = dict(done[key], brand=brand)
-        else:
-            rec = find_company(url, company, brand)
-            done[key] = rec
+        if key not in done:
+            done[key] = pre.get(key) or find_company(url, company, brand)
+        rec = dict(done[key], brand=brand)   # 같은 본부의 여러 브랜드가 같은 홈페이지를 쓰면 한 번만 방문
         # 상세 근거 파일: 브랜드관리번호가 있으면 그걸로 (회사명이 같아도 덮어쓰지 않게)
         fname = safe_name((r.get("브랜드관리번호") or "").strip() or f"{rec['company']}_{brand}")
         (outdir / f"{fname}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -333,7 +360,8 @@ def main():
             "dual_role": (rec["officer"] or {}).get("dual_role", ""), "ceo": rec.get("ceo"),
             **passthrough,
         })
-        print(f"[{rec['status']}] {rec['company']} / {brand} method={rec['method']} emails={len(rec['emails'])} officer={rec['officer'] and rec['officer']['name']}")
+        if args.workers <= 1:
+            print(f"[{rec['status']}] {rec['company']} / {brand} method={rec['method']} emails={len(rec['emails'])} officer={rec['officer'] and rec['officer']['name']}")
     if n_skip:
         print(f"(홈페이지가 비어 있어 건너뛴 행: {n_skip}개)")
     if not summary:
@@ -342,7 +370,9 @@ def main():
     with open(outdir / "summary.csv", "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=fields, restval="")
         w.writeheader(); w.writerows(summary)
+    from collections import Counter
     print(f"\n완료: {len(summary)}곳 (방문 {len(done)}곳) → output/summary.csv")
+    print("상태:", dict(Counter(x["자동화_상태"] for x in summary)))
 
 
 if __name__ == "__main__":
