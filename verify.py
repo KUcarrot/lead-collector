@@ -7,7 +7,7 @@
 결과: output/verify_날짜_시간.xlsx
   - 요약: 컬럼별 일치/근접/불일치/한쪽만 있음 개수
   - 비교: 영업 시트 행마다 [시트값 | 수집값 | 판정]  (초록=일치, 노랑=근접·확인, 빨강=불일치, 보라=변경됨)
-  - 미매칭: 수집 결과에서 못 찾은 영업 시트 행
+  - 미매칭: 비교 대상을 확정하지 못한 영업 시트 행과 사유
 """
 
 import datetime as dt
@@ -28,6 +28,8 @@ COLS = ["가맹본부(회사)", "브랜드", "홈페이지", "주소", "주소(�
 
 OK, NEAR, BAD, ONLY_SHEET, ONLY_NEW, EMPTY = "일치", "근접", "불일치", "시트에만", "수집에만", "-"
 CHANGED = "변경됨"  # 시트 값이 공정위의 '이전 가맹본부'/'이전 브랜드'와 같음 → 오류가 아니라 사명 변경·본부 이관·브랜드명 변경
+CONFIRMED, REVIEW, UNMATCHED = "확정", "확인필요", "미매칭"
+NOT_FOUND = "못 찾음"
 
 
 def changed_since(col, sheet_val, row):
@@ -113,27 +115,39 @@ def build_index(df):
         for k in {T.norm_brand(r["브랜드"]), T.norm_brand(r["브랜드"], drop_paren=False)}:
             if k:
                 by_brand.setdefault(k, []).append(r)
-        k = T.norm_company(r["가맹본부(회사)"])
-        if k:
+        company = r["가맹본부(회사)"]
+        if not empty(company) and (k := T.norm_company(company)):
             by_hq.setdefault(k, []).append(r)
     return by_brand, by_hq
 
 
 def find(sheet_row, brand, by_brand, by_hq):
-    hq = T.norm_company(sheet_row.get("가맹본부(회사)"))
-    if brand:
-        rows = by_brand.get(T.norm_brand(brand)) or by_brand.get(T.norm_brand(brand, drop_paren=False))
-        if rows:
+    company = sheet_row.get("가맹본부(회사)")
+    hq = "" if empty(company) else T.norm_company(company)
+    if not empty(brand):
+        keys = {T.norm_brand(brand), T.norm_brand(brand, drop_paren=False)}
+        candidates = {id(row): row for key in keys for row in by_brand.get(key, ())}
+        rows = list(candidates.values())
+        if not rows:
+            return None, NOT_FOUND
+        if not hq:
             if len(rows) == 1:
                 return rows[0], "브랜드명"
-            for r in rows:
-                if hq and hq == T.norm_company(r["가맹본부(회사)"]):
-                    return r, "브랜드+본부명"
-            return rows[0], f"브랜드명(동명 {len(rows)}개, 확인필요)"
-    if hq and hq in by_hq:
-        rows = by_hq[hq]
-        return rows[0], "본부명" + (f"(브랜드 {len(rows)}개 중 첫 번째)" if len(rows) > 1 else "")
-    return None, "못 찾음"
+            return None, f"{REVIEW}: 동명 브랜드"
+
+        company_rows = [row for row in rows if T.norm_company(row["가맹본부(회사)"]) == hq]
+        if len(company_rows) == 1:
+            return company_rows[0], "브랜드+본부명"
+        if not company_rows:
+            return None, f"{REVIEW}: 본부 불일치"
+        return None, f"{REVIEW}: 같은 본부에 동명 후보 여러 개"
+
+    rows = by_hq.get(hq, [])
+    if len(rows) == 1:
+        return rows[0], "본부명"
+    if rows:
+        return None, f"{REVIEW}: 본부에 여러 브랜드"
+    return None, NOT_FOUND
 
 
 def main():
@@ -147,14 +161,18 @@ def main():
     new = pd.read_csv(csv, dtype=str)
     by_brand, by_hq = build_index(new)
 
-    rows, missing = [], []
+    match_cols = ["시트 행", "시트 본부", "시트 브랜드", "매칭", "매칭 상태"]
+    comparison_cols = match_cols + [f"{c} | {kind}" for c in COLS for kind in ("시트", "수집", "판정")]
+    rows = []
     for s in sheet:
         brands = T.split_brands(s.get("브랜드")) or [None]
         for b in brands:
             m, how = find(s, b, by_brand, by_hq)
-            rec = {"시트 행": s["_row"], "시트 본부": s.get("가맹본부(회사)"), "시트 브랜드": b, "매칭": how}
+            status = CONFIRMED
             if m is None:
-                missing.append(rec)
+                status = UNMATCHED if how == NOT_FOUND else REVIEW
+            rec = {"시트 행": s["_row"], "시트 본부": s.get("가맹본부(회사)"), "시트 브랜드": b,
+                   "매칭": how, "매칭 상태": status}
             for c in COLS:
                 a = b if c == "브랜드" else s.get(c)
                 v = None if m is None else m.get(c)
@@ -166,8 +184,13 @@ def main():
                 rec[f"{c} | 판정"] = j
             rows.append(rec)
 
-    cmp_df = pd.DataFrame(rows)
-    matched = cmp_df[cmp_df["매칭"] != "못 찾음"]
+    cmp_df = pd.DataFrame(rows, columns=comparison_cols)
+    matched = cmp_df[cmp_df["매칭 상태"] == CONFIRMED]
+    missing = cmp_df.loc[cmp_df["매칭 상태"] != CONFIRMED, match_cols]
+    status_counts = cmp_df["매칭 상태"].value_counts()
+    match_summary = " / ".join(
+        f"{status} {status_counts.get(status, 0)}건" for status in (CONFIRMED, REVIEW, UNMATCHED)
+    )
     summ = []
     for c in COLS:
         vc = matched[f"{c} | 판정"].value_counts()
@@ -181,7 +204,7 @@ def main():
 
     head = pd.DataFrame([
         {"컬럼": f"영업 시트 비교 대상 {len(cmp_df)}건 (브랜드 여러 개인 행은 나눠서)"},
-        {"컬럼": f"수집 결과에서 찾음 {len(matched)}건 / 못 찾음 {len(missing)}건"},
+        {"컬럼": match_summary},
         {"컬럼": "변경됨 = 시트 값이 공정위의 작년 이름(이전 가맹본부·이전 브랜드)과 같음 → 시트를 새 이름으로 업데이트하면 됨"},
         {"컬럼": "판정 기준: 매장수 ±10% 이내=근접 / 홈페이지는 도메인 비교 / 주소는 시도·시군구·도로명 비교(시·구만 같으면 근접)"},
         {"컬럼": "업종은 분류 체계가 달라 포함 관계만 보고, 다르면 '근접'(확인용)으로 표시"},
@@ -194,7 +217,7 @@ def main():
         head.to_excel(w, sheet_name="요약", index=False, header=False)
         summ_df.to_excel(w, sheet_name="요약", index=False, startrow=len(head))
         cmp_df.to_excel(w, sheet_name="비교", index=False)
-        pd.DataFrame(missing).to_excel(w, sheet_name="미매칭", index=False)
+        missing.to_excel(w, sheet_name="미매칭", index=False)
 
         fills = {OK: "C6EFCE", NEAR: "FFEB9C", BAD: "FFC7CE", ONLY_SHEET: "F2F2F2", ONLY_NEW: "DDEBF7",
                  CHANGED: "E4DFEC"}
@@ -215,7 +238,7 @@ def main():
         w.sheets["요약"].column_dimensions["A"].width = 18
 
     print("\n" + summ_df.to_string(index=False))
-    print(f"\n찾음 {len(matched)} / 못 찾음 {len(missing)}  →  {out}")
+    print(f"\n{match_summary}  →  {out}")
 
 
 if __name__ == "__main__":
