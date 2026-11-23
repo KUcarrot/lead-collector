@@ -109,15 +109,41 @@ def judge(col, a, b):
     return OK if str(a).strip() == str(b).strip() else BAD
 
 
+def company_names(row):
+    """공정위 행의 본부 이름들: 올해 이름 + 작년 이름('이전 가맹본부', 끝의 (사업자번호) 제거)"""
+    names = [row.get("가맹본부(회사)")]
+    prev = row.get("이전 가맹본부")
+    if not empty(prev):
+        names.append(re.sub(r"\s*\([\d-]+\)$", "", str(prev)))
+    return [n for n in names if not empty(n)]
+
+
+def company_match(sheet_company, row):
+    """시트 본부명이 공정위 행의 본부와 같은 회사인가 → (같음 여부, 작년 이름으로 맞았는지)
+    - (주)·띄어쓰기·괄호 표기 차이는 무시: 케이비엠 = 케이비엠(KBM)
+    - 한쪽이 다른 쪽을 포함하면 같은 회사로 봄: 프레시크레딧강남본점 ⊃ 프레시크레딧
+    - 작년 이름과 같으면 사명 변경·본부 이관 → 비교는 하고 판정은 '변경됨'"""
+    x = T.norm_brand(sheet_company)
+    if not x:
+        return False, False
+    for i, name in enumerate(company_names(row)):
+        y = T.norm_brand(name)
+        if y and (x == y or (min(len(x), len(y)) >= 3 and (x in y or y in x))):
+            return True, i > 0
+    return False, False
+
+
 def build_index(df):
     by_brand, by_hq = {}, {}
     for _, r in df.iterrows():
         for k in {T.norm_brand(r["브랜드"]), T.norm_brand(r["브랜드"], drop_paren=False)}:
             if k:
                 by_brand.setdefault(k, []).append(r)
-        company = r["가맹본부(회사)"]
-        if not empty(company) and (k := T.norm_company(company)):
-            by_hq.setdefault(k, []).append(r)
+        for name in company_names(r):   # 작년 본부 이름으로도 찾을 수 있게
+            if (k := T.norm_company(name)):
+                ids = {id(x) for x in by_hq.get(k, [])}
+                if id(r) not in ids:
+                    by_hq.setdefault(k, []).append(r)
     return by_brand, by_hq
 
 
@@ -135,10 +161,11 @@ def find(sheet_row, brand, by_brand, by_hq):
                 return rows[0], "브랜드명"
             return None, f"{REVIEW}: 동명 브랜드"
 
-        company_rows = [row for row in rows if T.norm_company(row["가맹본부(회사)"]) == hq]
-        if len(company_rows) == 1:
-            return company_rows[0], "브랜드+본부명"
-        if not company_rows:
+        hits = [(row, company_match(company, row)[1]) for row in rows if company_match(company, row)[0]]
+        if len(hits) == 1:
+            row, by_prev = hits[0]
+            return row, "브랜드+본부명" + ("(작년 이름)" if by_prev else "")
+        if not hits:
             return None, f"{REVIEW}: 본부 불일치"
         return None, f"{REVIEW}: 같은 본부에 동명 후보 여러 개"
 
