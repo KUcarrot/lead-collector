@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""fransol-contact-finder: 프랜차이즈 본사 컨택 입구 자동 탐색기 (v0.5)
+
+SKILL.md v0.4 검증 전략 → 코드 구현.
+- 푸터 우선, http 재시도, 개인정보처리방침 책임자 추출(겸직 판정),
+  SPA/차단 판정 시 Playwright 렌더링 자동 전환, 개인 이메일 수집 금지.
+"""
+import csv, json, os, re, sys, hashlib, pathlib, datetime
+from urllib.parse import urlparse, urljoin
+import requests
+from bs4 import BeautifulSoup
+
+UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
+TIMEOUT = 15
+MIN_TEXT_LEN = 1000  # 이보다 짧으면 SPA/차단 의심 → 렌더링 전환
+
+# 폴백 AI가 발견한 서브페이지 URL 패턴(역전파): 폴백 성공 경로를 코드에 포장
+SUBPAGE_HINTS = ("/about", "/doc/company1.php", "/doc/franchise1.php", "/doc/franchise3.php",
+                 "/company", "/intro", "/info", "/founder", "/startup", "/franchise", "/contact")
+
+# 정보통신망법: 무단 수집 금지 대상(개인용 이메일 도메인)
+PERSONAL_EMAIL_DOMAINS = {"naver.com", "gmail.com", "daum.net", "hanmail.net", "nate.com", "kakao.com", "hotmail.com", "yahoo.com"}
+GENERIC_PREFIXES = {"info", "contact", "cs", "help", "support", "sales", "partners", "franchise", "biz", "office", "admin", "master", "ceo", "pr", "marketing"}
+# 언론사·외부 서비스 도메인 필터 (진이푸드 사례: news@beyondpost.co.kr 등 오탐)
+NEWS_DOMAINS = {"beyondpost.co.kr", "mt.co.kr", "yna.co.kr", "hankyung.com", "chosun.com", "joongang.co.kr", "khan.co.kr", "dt.co.kr", "etnews.com", "sedaily.com", "mk.co.kr", "asiae.co.kr", "zdnet.co.kr", "bloter.net", "news1.kr", "ytn.co.kr", "kbs.co.kr", "mbc.co.kr", "sbs.co.kr", "jtbc.co.kr", "foodnews.co.kr", "thinkfood.co.kr", "biztribune.co.kr"}
+PRIVACY_PATH_HINTS = ("privacy", "policy", "personal")
+PHONE_RE = re.compile(r"(?:02|031|032|033|041|042|043|044|050\d|051|052|053|054|055|061|062|063|064|070|15\d\d|16\d\d|18\d\d)-?\d{3,4}-?\d{4}|1566-?\d{4}|1677-?\d{4}|1800-?\d{4}|1522-?\d{4}|1644-?\d{4}")
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def normalize_url(url: str) -> list[str]:
+    """https 우선, 실패 대비 http 후보도 반환 (한글 도메인 http 우회 교훈)."""
+    url = url.strip()
+    if not url.startswith("http"):
+        url = "https://" + url
+    out = [url]
+    if url.startswith("https://"):
+        out.append(url.replace("https://", "http://", 1))
+    return out
+
+
+def fetch(url: str) -> tuple[str | None, str]:
+    """정적 fetch. (html, final_url) 반환. 실패 시 (None, url)."""
+    try:
+        r = requests.get(url, headers=UA, timeout=TIMEOUT)
+        ctype = r.headers.get("content-type", "")
+        if r.status_code != 200 or "html" not in ctype:
+            return None, url
+        r.encoding = r.apparent_encoding or "utf-8"
+        return r.text, str(r.url)
+    except Exception:
+        return None, url
+
+
+def render(url: str) -> tuple[str | None, str]:
+    """Playwright 렌더링 (SPA 대응). 미설치/실패 시 None."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None, url
+    try:
+        with sync_playwright() as p:
+            b = p.chromium.launch(headless=True)
+            pg = b.new_page(user_agent=UA["User-Agent"])
+            pg.goto(url, timeout=25000, wait_until="networkidle")
+            pg.wait_for_timeout(1200)  # 동적 콘텐츠 여유
+            html = pg.content()
+            b.close()
+            return html, url
+    except Exception:
+        return None, url
+
+
+def looks_blocked(html: str, text: str) -> bool:
+    """캡차/차단/빈 본문 판정."""
+    low = text.lower()
+    if any(k in low for k in ("captcha", "access denied", "접속 거부", "보안 확인")):
+        return True
+    return len(text.strip()) < MIN_TEXT_LEN
+
+
+def parse_page(html: str, base_url: str) -> dict:
+    soup = BeautifulSoup(html, "html.parser")
+    for t in soup(["script", "style", "noscript"]):
+        t.decompose()
+    # 푸터 우선 추출 (푸터 없으면 전체에서)
+    footer = soup.find("footer") or soup
+    ftext = footer.get_text(" ", strip=True)
+    body_text = soup.get_text(" ", strip=True)
+
+    result = {"emails": [], "phones": [], "privacy_url": None, "form_links": [], "raw_footer": ftext[:500]}
+
+    seen_em = set()
+    seen_ex = set()
+    for em in EMAIL_RE.findall(ftext) + EMAIL_RE.findall(body_text):
+        e = em.lower()
+        dom = e.split("@")[1]
+        if dom in PERSONAL_EMAIL_DOMAINS or dom in NEWS_DOMAINS:
+            # 개인용 도메인(hanmail 등)은 자동 수집하지 않지만 **기록만 남김** — 폴백이 발견한 오레시피 사례:
+            # 회사가 업무용으로 공개한 연락처라 수동 확인 대상으로 별도 등급(excluded_personal_domain) 기록
+            if e not in seen_ex:
+                seen_ex.add(e)
+                result.setdefault("excluded_emails", []).append({"email": e, "reason": "personal_domain", "note": "자동 수집 제외 — 수동 확인 대상"})
+            continue
+        if e not in seen_em:
+            seen_em.add(e)
+            local = e.split("@")[0]
+            etype = "confirmed_generic" if local in GENERIC_PREFIXES else "confirmed_domain"
+            result["emails"].append({"email": e, "type": etype})
+
+    # 푸터 강화: 푸터 텍스트가 너무 짧으면(컨테이너 분리 등) 페이지 전체 하단 3000자도 스캔
+    footer_pool = ftext if len(ftext) > 200 else ftext + " " + body_text[-3000:]
+    seen_ph = set()
+    for ph in PHONE_RE.findall(footer_pool):
+        ph = ph.strip()
+        if ph not in seen_ph and not ph.startswith("010"):
+            seen_ph.add(ph)  # 휴대전화(010)는 수집하지 않음 - 개인정보 주의
+            result["phones"].append(ph)
+
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        joined = urljoin(base_url, href)
+        low = href.lower()
+        if any(h in low for h in PRIVACY_PATH_HINTS) and "privacy_url" not in result:
+            result["privacy_url"] = joined
+        if any(k in low for k in ("contact", "franchise", "inquiry", "apply", "가맹", "창업")):
+            result["form_links"].append(joined)
+    result["form_links"] = list(dict.fromkeys(result["form_links"]))[:5]
+
+    # 사업자번호·대표자 (푸터 + 본문 하단에서 정규식 강화)
+    m = re.search(r"사업자(?:등록)?번호\s*[:：]?\s*(\d{3}-\d{2}-\d{5})", ftext + " " + body_text)
+    if m:
+        result["biz_no"] = m.group(1)
+    m = re.search(r"(?:대표(?:자|이사)?|상호명)\s*[:：]?\s*([가-힣]{2,8}(?:\(주\)|주식회사)?)\s+(?:대표|사업자|주소|전화|가맹)|대표\s*[:：]\s*([가-힣]{2,4})", ftext)
+    if m:
+        name = (m.group(1) or m.group(2) or "").strip()
+        if re.fullmatch(r"[가-힣]{2,4}", name):
+            result["ceo"] = name
+
+    # 개인정보보호책임자 (방침 전문 또는 본문)
+    for src in (body_text,):
+        m = re.search(r"개인정보(?:보호|관리|취급)(?:보호)?책임자[^\n]{0,120}?성명\s*[:：]\s*([가-힣]{2,4})\s*\(([^)]+)\)", src)
+        if m:
+            result["officer"] = {"name": m.group(1), "title": m.group(2), "source": "privacy_policy"}
+            break
+        m2 = re.search(r"개인정보(?:보호|관리|취급)(?:보호)?책임자\s*[:：]\s*([가-힣]{2,4})", src)
+        if m2:
+            result["officer"] = {"name": m2.group(1), "title": None, "source": "page"}
+            break
+    return result
+
+
+def extract_privacy_officer(html: str) -> dict | None:
+    soup = BeautifulSoup(html, "html.parser")
+    text = soup.get_text("\n", strip=True)
+    m = re.search(r"성명\s*[:：]\s*([가-힣]{2,4})\s*\(([^)]{1,20})\)", text)
+    if m:
+        return {"name": m.group(1), "title": m.group(2), "source": "privacy_policy"}
+    m = re.search(r"개인정보(?:보호|관리|취급)(?:보호)?책임자[^\n]{0,80}?([가-힣]{2,4})\s*\(([^)]{1,20})\)", text)
+    if m:
+        return {"name": m.group(1), "title": m.group(2), "source": "privacy_policy"}
+    return None
+
+
+def is_same_person(officer: dict | None, ceo: str | None) -> bool:
+    """겸직 판정: 책임자 == 대표 (SKILL 교훈: 대표 2건, 실무 1건 겸직 확인됨)."""
+    return bool(officer and ceo and officer.get("name") == ceo)
+
+
+def find_company(url: str, company: str = "", brand: str = "") -> dict:
+    rec = {"company": company or urlparse(url).netloc, "brand": brand, "url": url,
+           "emails": [], "phones": [], "officer": None, "form_links": [],
+           "ceo": None, "biz_no": None, "method": None, "status": "failed"}
+
+    html = final = None
+    for u in normalize_url(url):  # https → http 재시도
+        html, final = fetch(u)
+        if html:
+            rec["method"] = "static"
+            break
+    if html:
+        text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+        if looks_blocked(html, text):
+            html = None  # 렌더링 전환
+
+    if not html:
+        html, final = render(url)  # SPA/차단 → Playwright 전환
+        if html:
+            rec["method"] = "rendered"
+
+    if not html:
+        # 폴백이 발견한 서브페이지 패턴 시도(역전파) — 메인만으로 부족할 때 서브페이지 훑기
+        base = final or url
+        for hint in SUBPAGE_HINTS:
+            cand = urljoin(base, hint)
+            sh, sfinal = fetch(cand)
+            if sh:
+                stext = BeautifulSoup(sh, "html.parser").get_text(" ", strip=True)
+                if len(stext) > MIN_TEXT_LEN and not looks_blocked(sh, stext):
+                    html, final = sh, sfinal
+                    rec["method"] = "subpage"
+                    break
+
+    if not html:
+        rec["status"] = "blocked_or_spa"  # 캡차 가능성: 사람 확인 단계로 분기
+        return rec
+
+    parsed = parse_page(html, final)
+    rec.update({k: parsed[k] for k in ("emails", "phones", "form_links", "ceo", "biz_no") if parsed.get(k)})
+
+    # 개인정보처리방침: 링크 href뿐 아니라 **메인 페이지 본문에 방침 전문이 포함된 경우**(모달·아코디언)도 처리 — 두찜 사례
+    officer = None
+    if parsed.get("privacy_url"):
+        phtml, _ = fetch(parsed["privacy_url"])
+        if phtml:
+            text = BeautifulSoup(phtml, "html.parser").get_text(" ", strip=True)
+            if len(text) < MIN_TEXT_LEN:
+                phtml, _ = render(parsed["privacy_url"])  # 방침 페이지도 SPA면 렌더링
+                text = BeautifulSoup(phtml, "html.parser").get_text(" ", strip=True) if phtml else ""
+        else:
+            phtml, _ = render(parsed["privacy_url"])
+            text = BeautifulSoup(phtml, "html.parser").get_text(" ", strip=True) if phtml else ""
+        if text and len(text) >= MIN_TEXT_LEN:
+            officer = extract_privacy_officer(phtml)
+
+    # 방침 본문이 메인 HTML에 포함된 경우 (javascript:void(0) 모달)
+    if not officer:
+        officer = extract_privacy_officer(html)
+
+    if officer:
+        rec["officer"] = officer
+
+    # 서브페이지 병행 탐색: 이메일·전화가 비었으면 폴백 발견 패턴 URL을 추가 조회 (excluded 포함하여 판단)
+    if not rec["emails"] and not rec["phones"]:
+        base = final or url
+        for hint in SUBPAGE_HINTS:
+            cand = urljoin(base, hint)
+            sh, _ = fetch(cand)
+            if not sh:
+                continue
+            sp = parse_page(sh, cand)
+            for e in sp["emails"]:
+                if e["email"] not in [x["email"] for x in rec["emails"]]:
+                    rec["emails"].append(e)
+            # 서브페이지에서 제외 등급 이메일 발견 시 기록만 유지(수동 확인 대상)
+            for ex in sp.get("excluded_emails", []):
+                rec.setdefault("excluded_emails", [])
+                if ex["email"] not in [x["email"] for x in rec["excluded_emails"]]:
+                    rec["excluded_emails"].append(ex)
+            for p in sp["phones"]:
+                if p not in rec["phones"]:
+                    rec["phones"].append(p)
+            if sp.get("officer") and not rec.get("officer"):
+                rec["officer"] = sp["officer"]
+            if rec["emails"] or rec["phones"] or rec.get("excluded_emails"):
+                rec["status"] = "ok"
+                rec["method"] = rec.get("method", "static") + "+subpage"
+                break
+
+    if not rec["officer"] and parsed.get("officer"):
+        rec["officer"] = parsed["officer"]
+
+    # 겸직 판정
+    if is_same_person(rec.get("officer"), rec.get("ceo")):
+        rec["officer"]["dual_role"] = True
+
+    # 최종 판정: 서브페이지 탐색 결과 반영 후 재평가
+    rec["status"] = "ok" if (rec["emails"] or rec["phones"] or rec["officer"]) else "no_contact_found"
+    return rec
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit("사용법: python find_contacts.py companies.csv")
+    infile = pathlib.Path(sys.argv[1])
+    outdir = pathlib.Path("output"); outdir.mkdir(exist_ok=True)
+    rows = list(csv.DictReader(open(infile, encoding="utf-8-sig")))
+    summary = []
+    for r in rows:
+        url = (r.get("url") or "").strip()
+        if not url:
+            continue
+        rec = find_company(url, r.get("company", ""), r.get("brand", ""))
+        (outdir / f"{rec['company']}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 시트 반영용 8컬럼 (sheet-column-spec.md 스펙)
+        src_urls = sorted({s.get("url", "") for e in rec["emails"] if isinstance(e.get("source"), dict) and e["source"].get("url")} |
+                          {rec.get("url", "")})
+        # 입력 CSV의 회사명·브랜드·URL 외 남는 컬럼(관리번호 등)은 컬럼명 그대로 결과에 따라붙임
+        passthrough = {k: (r.get(k) or "").strip() for k in r.keys()
+                       if k and k.strip().lower() not in ("company", "brand", "url", "가맹본부(회사)", "브랜드", "홈페이지") and (r.get(k) or "").strip()} 
+        summary.append({
+            "자동화_상태": {"ok": "ok", "no_contact_found": "no_contact", "blocked_or_spa": "blocked"}.get(rec["status"], rec["status"]),
+            "자동화_전화": "; ".join(rec["phones"][:3]),
+            "자동화_이메일": "; ".join(e["email"] for e in rec["emails"]),
+            "자동화_책임자": ((rec["officer"] or {}).get("name", "") + (" (" + (rec["officer"] or {}).get("title", "") + ")" if (rec["officer"] or {}).get("title") else "")) or "",
+            "자동화_사업자번호": rec.get("biz_no") or "",
+            "자동화_문의URL": "; ".join(rec["form_links"][:2]),
+            "자동화_출처": "; ".join(u for u in src_urls if u)[:300],
+            "자동화_실행일": datetime.date.today().isoformat(),
+            # 내부용 (시트 미반영, 연동 참고)
+            "company": rec["company"], "method": rec["method"],
+            "dual_role": (rec["officer"] or {}).get("dual_role", ""), "ceo": rec.get("ceo"),
+            **passthrough,
+        })
+        print(f"[{rec['status']}] {rec['company']} method={rec['method']} emails={len(rec['emails'])} officer={rec['officer'] and rec['officer']['name']}")
+    if summary:
+        with open(outdir / "summary.csv", "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=summary[0].keys())
+            w.writeheader(); w.writerows(summary)
+        print(f"\n완료: {len(summary)}곳 → output/summary.csv")
+
+
+if __name__ == "__main__":
+    main()
