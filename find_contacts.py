@@ -94,6 +94,11 @@ def parse_page(html: str, base_url: str) -> dict:
 
     seen_em = set()
     seen_ex = set()
+    if NO_EMAIL:
+        # 주소는 저장하지 않고, 업무용 이메일이 이 페이지에 '있는지'만 표시 (사람이 열어 보고 직접 복사)
+        result["email_on_page"] = any(
+            m.group(0).lower().split("@")[1] not in PERSONAL_EMAIL_DOMAINS | NEWS_DOMAINS
+            for m in EMAIL_RE.finditer(ftext + " " + body_text))
     for em in ([] if NO_EMAIL else EMAIL_RE.findall(ftext) + EMAIL_RE.findall(body_text)):
         e = em.lower()
         dom = e.split("@")[1]
@@ -172,7 +177,7 @@ def is_same_person(officer: dict | None, ceo: str | None) -> bool:
 def find_company(url: str, company: str = "", brand: str = "") -> dict:
     rec = {"company": company or urlparse(url).netloc, "brand": brand, "url": url,
            "emails": [], "phones": [], "officer": None, "form_links": [],
-           "ceo": None, "biz_no": None, "method": None, "status": "failed"}
+           "ceo": None, "biz_no": None, "method": None, "status": "failed", "email_pages": []}
 
     html = final = None
     for u in normalize_url(url):  # https → http 재시도
@@ -209,6 +214,8 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
 
     parsed = parse_page(html, final)
     rec.update({k: parsed[k] for k in ("emails", "phones", "form_links", "ceo", "biz_no") if parsed.get(k)})
+    if parsed.get("email_on_page"):
+        rec["email_pages"].append(final or url)
 
     # 개인정보처리방침: 링크 href뿐 아니라 **메인 페이지 본문에 방침 전문이 포함된 경우**(모달·아코디언)도 처리 — 두찜 사례
     officer = None
@@ -241,6 +248,8 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
             if not sh:
                 continue
             sp = parse_page(sh, cand)
+            if sp.get("email_on_page") and cand not in rec["email_pages"]:
+                rec["email_pages"].append(cand)
             for e in sp["emails"]:
                 if e["email"] not in [x["email"] for x in rec["emails"]]:
                     rec["emails"].append(e)
@@ -254,7 +263,7 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
                     rec["phones"].append(p)
             if sp.get("officer") and not rec.get("officer"):
                 rec["officer"] = sp["officer"]
-            if rec["emails"] or rec["phones"] or rec.get("excluded_emails"):
+            if rec["emails"] or rec["phones"] or rec.get("excluded_emails") or rec["email_pages"]:
                 rec["status"] = "ok"
                 rec["method"] = rec.get("method", "static") + "+subpage"
                 break
@@ -267,7 +276,7 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
         rec["officer"]["dual_role"] = True
 
     # 최종 판정: 서브페이지 탐색 결과 반영 후 재평가
-    rec["status"] = "ok" if (rec["emails"] or rec["phones"] or rec["officer"]) else "no_contact_found"
+    rec["status"] = "ok" if (rec["emails"] or rec["phones"] or rec["officer"] or rec["email_pages"]) else "no_contact_found"
     return rec
 
 
@@ -353,6 +362,7 @@ def main():
             "자동화_책임자": ((rec["officer"] or {}).get("name", "") + (" (" + (rec["officer"] or {}).get("title", "") + ")" if (rec["officer"] or {}).get("title") else "")) or "",
             "자동화_사업자번호": rec.get("biz_no") or "",
             "자동화_문의URL": "; ".join(rec["form_links"][:2]),
+            "자동화_이메일페이지": "; ".join(rec.get("email_pages", [])[:2]),   # 이메일이 적힌 페이지 (주소는 저장 안 함)
             "자동화_출처": "; ".join(u for u in src_urls if u)[:300],
             "자동화_실행일": datetime.date.today().isoformat(),
             # 내부용 (시트 미반영, 연동 참고)
