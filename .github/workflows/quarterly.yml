@@ -1,26 +1,67 @@
-# 3개월마다(1·4·7·10월 1일 09:00 KST) 자동 수집 → 구글 시트 업로드
-name: quarterly-lead-collect
+# 3개월마다(1·4·7·10월 1일 09:00 KST) 공정위 데이터 수집 → 영업 구글 시트 자동 갱신
+#   1) 공정위 수집 (기준년도 자동 선택)
+#   2) 영업 시트 정리: 빈칸 채움·값 수정·이름 통일·중복 표시·신규 브랜드(총 매장수 20~100)
+#   3) 담당자 탐색 → 4) 담당자 반영 (빈 칸만, 보라색, 이메일 주소는 저장·기입 안 함)
+# 반영 전 시트 탭 백업 1개(숨김)를 자동으로 만든다.
+#
+# 필요한 저장소 Secrets: DATA_GO_KR_KEY, NAVER_CLIENT_ID, NAVER_CLIENT_SECRET, GOOGLE_SA_JSON_CONTENT
+name: quarterly-lead-update
 on:
   schedule:
     - cron: "0 0 1 1,4,7,10 *"   # UTC 00:00 = KST 09:00
-  workflow_dispatch: {}          # 수동 실행 버튼
+  workflow_dispatch:              # Actions 탭의 'Run workflow' 버튼으로 수동 실행
+    inputs:
+      contacts:
+        description: "담당자 탐색까지 실행 (약 1시간 추가)"
+        type: boolean
+        default: true
+      new_brands:
+        description: "신규 브랜드 추가"
+        type: boolean
+        default: true
+
+concurrency:
+  group: quarterly-lead-update     # 동시에 두 번 돌지 않게
+  cancel-in-progress: false
 
 jobs:
-  collect:
+  update:
     runs-on: ubuntu-latest
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.11" }
-      - run: pip install -r requirements.txt
+      - name: install
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
       - name: write service account
-        run: echo '${{ secrets.GOOGLE_SA_JSON_CONTENT }}' > service_account.json
-      - name: collect
+        env:
+          GOOGLE_SA_JSON_CONTENT: ${{ secrets.GOOGLE_SA_JSON_CONTENT }}
+        run: printf '%s' "$GOOGLE_SA_JSON_CONTENT" > service_account.json
+      - name: run_all
         env:
           DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
           NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
           GOOGLE_SA_JSON: service_account.json
-        run: python collect.py run --gsheet
+        run: |
+          OPTS=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            [ "${{ inputs.contacts }}" = "false" ] && OPTS="$OPTS --no-contacts"
+            [ "${{ inputs.new_brands }}" = "false" ] && OPTS="$OPTS --no-new"
+          fi
+          ./run_all.sh $OPTS
+      - name: remove service account
+        if: always()
+        run: rm -f service_account.json
       - uses: actions/upload-artifact@v4
-        with: { name: leads, path: output/ }
+        if: always()
+        with:
+          name: lead-update-${{ github.run_number }}
+          path: |
+            output/*.csv
+            output/*.xlsx
+            output/*.log
+          retention-days: 30

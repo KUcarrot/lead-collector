@@ -131,6 +131,38 @@ def data_go_kr_get(url, params, max_pages=None):
     return all_rows
 
 
+def count_rows(url, params):
+    """API 결과 전체 건수(totalCount)만 확인 (1건만 요청)."""
+    key = (os.environ.get("DATA_GO_KR_KEY") or "").strip().strip('"').strip("'")
+    if "%" in key:
+        key = unquote(key)
+    c = config.DATA_GO_KR_COMMON
+    p = {c["key_param"]: key, c["page_param"]: 1, c["size_param"]: 1, c["type_param"]: c["type_value"], **params}
+    r = SESSION.get(url, params=p, timeout=TIMEOUT)
+    if r.status_code != 200:
+        raise ApiError(f"HTTP {r.status_code}: {r.text[:200]}")
+    return parse_data_go_kr(r.text)[1] or 0
+
+
+def latest_year(log=print):
+    """정보공개서가 충분히 쌓인 가장 최근 기준년도.
+    최근 3개 연도의 브랜드 수를 보고, 가장 많은 해의 95% 이상인 해 중 가장 최근 해를 고른다
+    (새 연도는 등록이 진행 중이라 한동안 브랜드 수가 적음)."""
+    import datetime as _dt
+    api = config.BRAND_MASTER_API
+    now = _dt.date.today().year
+    counts = {}
+    for y in (now - 2, now - 1, now):
+        try:
+            counts[y] = count_rows(api["url"], {api["year_param"]: y, **api["extra_params"]})
+        except ApiError:
+            counts[y] = 0
+    top = max(counts.values()) or 1
+    year = max(y for y, n in counts.items() if n >= 0.95 * top)
+    log("  기준년도 자동 선택: " + ", ".join(f"{y}년 {n:,}개" for y, n in counts.items()) + f" → {year}")
+    return year
+
+
 def _map_fields(rows, field_map):
     out = []
     for r in rows:

@@ -7,7 +7,7 @@
   - 같은 브랜드가 2행 이상이면 → 그 행들의 가맹본부·브랜드 칸만 빨간 배경 (행은 그대로, 본부는 보지 않음)
   - 홈페이지·주소·주소(대분류)·업종·브랜드수·매장수·직영점수·가맹점수: 빈 칸은 채우고 공정위와 다르면 수정
     (주소를 바꾸면 원래 주소는 주소 오른쪽 '변경이전주소' 열에. 홈페이지는 빈 칸만 채움)
-  - 시트에 없는 브랜드 중 가맹점수 또는 직영점수 20~100개를 마지막 행 다음부터 추가 (--new-limit 로 개수 제한)
+  - 시트에 없는 브랜드 중 총 매장수(가맹+직영) 20~100개를 마지막 행 다음부터 추가 (--new-limit 로 개수 제한)
   - --contacts output/summary.csv: find_contacts.py 결과로 담당자·직책·부서·담당자연락처의 빈 칸만 채움 (보라 배경)
 
 안전장치
@@ -61,7 +61,7 @@ PREV_ADDR = "변경이전주소"        # 주소를 공정위 기준으로 바�
 
 # 신규 브랜드 행에 넣는 고정값
 NEW_ROW_FIXED = {"리드인입": "공정위", "구분": "공정위 신규", "영업단계": "리드확보"}
-NEW_RANGE = (20, 100)            # 신규 브랜드 기준: 가맹점수 또는 직영점수가 이 범위
+NEW_RANGE = (20, 100)            # 신규 브랜드 기준: 총 매장수(가맹점수 + 직영점수)가 이 범위
 REGION_ALIAS = {"충북": "충청", "충남": "충청", "천안": "충청", "전북": "전라", "전남": "전라",
                 "경북": "경상", "경남": "경상", "김해": "경상", "창원": "경상"}
 
@@ -592,15 +592,15 @@ def export_contact_targets(values, path):
 
 
 def new_brand_candidates(leads, present_ids, limit=None):
-    """시트에 없는 브랜드 중 가맹점수 또는 직영점수가 NEW_RANGE 안인 것 (가맹점수 범위 안인 것 먼저, 그 안에선 많은 순)"""
+    """시트에 없는 브랜드 중 총 매장수(가맹점수 + 직영점수)가 NEW_RANGE 안인 것 (매장수 많은 순)"""
     lo, hi = NEW_RANGE
     f = pd.to_numeric(leads["가맹점수"], errors="coerce")
     d = pd.to_numeric(leads["직영점수"], errors="coerce")
-    cand = leads[(f.between(lo, hi) | d.between(lo, hi)) & ~leads["브랜드관리번호"].isin(present_ids)].copy()
+    total = pd.to_numeric(leads["매장수 (개)"], errors="coerce").fillna(f.fillna(0) + d.fillna(0))
+    cand = leads[total.between(lo, hi) & ~leads["브랜드관리번호"].isin(present_ids)].copy()
     cand = cand.drop_duplicates("브랜드관리번호")   # 공정위 목록의 같은 번호 중복 행은 한 번만 추가
-    cand["_f"], cand["_d"] = f, d
-    cand["_in"] = f.between(lo, hi)   # 가맹점수가 범위 안인 브랜드를 먼저, 직영점수만 범위 안인 건 뒤에
-    cand = cand.sort_values(["_in", "_f", "_d"], ascending=False)
+    cand["_t"], cand["_f"] = total, f
+    cand = cand.sort_values(["_t", "_f"], ascending=False)
     return cand.head(limit) if limit else cand
 
 
@@ -1007,7 +1007,7 @@ def main():
                 print(f"  {label}: 빈칸 채움 {a_} / 틀린 값 수정 {b_}")
     if len(new_rows):
         print(f"\n신규 브랜드 {len(new_rows):,}개 → {new_rows['행'].min()}행부터 {new_rows['행'].max()}행까지 추가 "
-              f"(가맹점수 {NEW_RANGE[0]}~{NEW_RANGE[1]} 먼저 → 직영점수만 범위 안인 브랜드)")
+              f"(총 매장수 {NEW_RANGE[0]}~{NEW_RANGE[1]}개, 많은 순)")
 
     if args.contacts:
         print(f"\n담당자 자동 기입 {len(contact_notes)}행 (빈 칸만, 보라 배경). 담당자이메일은 자동 기입하지 않음")

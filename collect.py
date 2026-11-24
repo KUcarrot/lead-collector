@@ -325,12 +325,13 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pr = sub.add_parser("probe", help="API 응답 필드 확인")
-    pr.add_argument("--year", type=int, default=config.BASE_YEAR)
+    pr.add_argument("--year", default=str(config.BASE_YEAR), help="기준년도 (auto: 자동 선택)")
     pr.add_argument("--brand-no", help="가맹점·직영점 API 테스트용 브랜드관리번호")
     pr.add_argument("--query", help="네이버 검색 테스트 키워드")
 
     rn = sub.add_parser("run", help="수집 실행")
-    rn.add_argument("--year", type=int, default=config.BASE_YEAR)
+    rn.add_argument("--year", default=str(config.BASE_YEAR),
+                    help="기준년도 숫자 또는 auto (정보공개서가 충분히 쌓인 가장 최근 해를 자동 선택, 3개월 자동 실행용)")
     rn.add_argument("--from-sheet", help="기존 영업 시트 .xlsx (PoC 비교용)")
     rn.add_argument("--sheet-name", help="탭 이름 (기본: 첫 번째 탭)")
     rn.add_argument("--limit", type=int, help="최대 대상 수 (PoC: 30)")
@@ -339,6 +340,10 @@ def main():
                     help="네이버 홈페이지 검색 생략 (공정위 데이터만, 가장 빠름)")
 
     args = p.parse_args()
+    if str(getattr(args, "year", "")).lower() == "auto":
+        args.year = sources.latest_year(log)
+    elif hasattr(args, "year"):
+        args.year = int(args.year)
     try:
         {"probe": cmd_probe, "run": cmd_run}[args.cmd](args)
     except sources.ApiError as e:
