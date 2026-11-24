@@ -769,6 +769,11 @@ def apply_gsheet(sh, ws, actions, layout):
         if hrow == min(HEADER_ROWS):   # 기준 열 머리글이 2~4행 병합이면 새 열도 같게 ('주소' 등)
             reqs.append({"mergeCells": {"range": {"sheetId": ws.id, "startRowIndex": hrow - 1, "endRowIndex": max(HEADER_ROWS),
                                                   "startColumnIndex": c0, "endColumnIndex": c0 + 1}, "mergeType": "MERGE_ALL"}})
+        # 테두리 등은 왼쪽 열을 따르되, 데이터 행 배경(보라·빨강)은 물려받지 않도록 흰색으로 되돌림
+        reqs.append({"repeatCell": {"range": {"sheetId": ws.id, "startRowIndex": max(HEADER_ROWS),
+                                              "startColumnIndex": c0, "endColumnIndex": c0 + 1},
+                                    "cell": {"userEnteredFormat": {"backgroundColor": {"red": 1, "green": 1, "blue": 1}}},
+                                    "fields": "userEnteredFormat.backgroundColor"}})
         sh.batch_update({"requests": reqs})
         print(f"  '{lab}' 열 추가")
     if layout.get("inserts"):
