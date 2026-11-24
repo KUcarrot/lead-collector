@@ -162,11 +162,12 @@ def build_targets(args, master):
         for r in sheet:
             for b in T.split_brands(r.get("브랜드")) or [r.get("가맹본부(회사)")]:
                 targets.append((b, r.get("가맹본부(회사)"), r))
-        # 브랜드명 기준 중복 제거
+        # 브랜드와 본부가 모두 같은 대상만 중복 제거
         seen, uniq = set(), []
         for t in targets:
-            k = T.norm_brand(t[0])
-            if k and k not in seen:
+            brand_key = T.norm_brand(t[0])
+            k = (brand_key, T.norm_company(t[1]))
+            if brand_key and k not in seen:
                 seen.add(k)
                 uniq.append(t)
         return uniq[: args.limit] if args.limit else uniq
