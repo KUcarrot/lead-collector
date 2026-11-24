@@ -286,6 +286,14 @@ COL_COMPANY = ("company", "가맹본부(회사)")
 COL_BRAND = ("brand", "브랜드")
 
 
+def url_key(url: str) -> str:
+    """같은 사이트인지 비교하는 키: 도메인(대소문자 구분 없음)만 소문자로, 경로는 그대로, 끝의 '/'와 공백 제거.
+    http://WWW.Example.com/ 과 http://www.example.com 은 같은 키, /Brand 와 /brand 는 다른 키."""
+    u = re.sub(r"\s+", "", url or "")
+    p = urlparse(u if "://" in u else "http://" + u)
+    return f"{p.scheme.lower()}://{p.netloc.lower()}{p.path.rstrip('/')}" + (f"?{p.query}" if p.query else "")
+
+
 def pick(r: dict, names: tuple) -> str:
     for n in names:
         v = (r.get(n) or "").strip()
@@ -323,7 +331,7 @@ def main():
         for r in rows:
             u = pick(r, COL_URL)
             if u:
-                jobs.setdefault(u.lower().rstrip("/"), (u, pick(r, COL_COMPANY), pick(r, COL_BRAND)))
+                jobs.setdefault(url_key(u), (u, pick(r, COL_COMPANY), pick(r, COL_BRAND)))
         print(f"고유 홈페이지 {len(jobs):,}곳을 {args.workers}개씩 동시에 방문합니다" + (" (이메일 제외)" if NO_EMAIL else ""), flush=True)
         with ProcessPoolExecutor(max_workers=args.workers) as ex:
             futs = {k: ex.submit(find_company, *v) for k, v in jobs.items()}
@@ -343,10 +351,11 @@ def main():
             n_skip += 1
             continue
         company, brand = pick(r, COL_COMPANY), pick(r, COL_BRAND)
-        key = url.lower().rstrip("/")
+        key = url_key(url)
         if key not in done:
             done[key] = pre.get(key) or find_company(url, company, brand)
-        rec = dict(done[key], brand=brand)   # 같은 본부의 여러 브랜드가 같은 홈페이지를 쓰면 한 번만 방문
+        # 같은 홈페이지는 한 번만 방문하되, 회사명·브랜드·주소는 이 행의 값으로 (다른 회사 행에 앞 행 값이 붙지 않게, PR #2)
+        rec = dict(done[key], company=company or urlparse(url).netloc, brand=brand, url=url)
         # 상세 근거 파일: 브랜드관리번호가 있으면 그걸로 (회사명이 같아도 덮어쓰지 않게)
         fname = safe_name((r.get("브랜드관리번호") or "").strip() or f"{rec['company']}_{brand}")
         (outdir / f"{fname}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -368,8 +377,9 @@ def main():
             # 내부용 (시트 미반영, 연동 참고)
             "company": rec["company"], "brand": brand, "method": rec["method"],
             "dual_role": (rec["officer"] or {}).get("dual_role", ""), "ceo": rec.get("ceo"),
-            **passthrough,
         })
+        for column, value in passthrough.items():   # 입력 CSV 컬럼이 결과 컬럼을 덮어쓰지 않게 (PR #2)
+            summary[-1].setdefault(column, value)
         if args.workers <= 1:
             print(f"[{rec['status']}] {rec['company']} / {brand} method={rec['method']} emails={len(rec['emails'])} officer={rec['officer'] and rec['officer']['name']}")
     if n_skip:
