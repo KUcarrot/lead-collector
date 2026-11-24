@@ -584,11 +584,13 @@ def plan_contacts(values, layout, contacts, headers=HEADER_ROWS):
 
 
 def export_contact_targets(values, path):
-    """담당자·직책·부서·담당자연락처·담당자이메일이 모두 비어 있고 홈페이지가 있는 행 → find_contacts.py 입력 CSV"""
+    """홈페이지가 있고, ① 담당자 5칸이 모두 비었거나 ② 교육 근거·현장지원 근거가 비어 있는 행 → find_contacts.py 입력 CSV
+    (②: 연락처는 이미 있어도 근거는 아직 없는 행. 시트에 쓸 때는 어차피 빈 칸만 채운다)"""
     col = {}
     for hr in HEADER_ROWS:
         for ci, v in enumerate(values[hr - 1] if hr - 1 < len(values) else []):
-            for label in CONTACT_COLS + ["담당자이메일", "홈페이지", "가맹본부(회사)", "브랜드", "브랜드관리번호", "사업자번호"]:
+            for label in CONTACT_COLS + ["담당자이메일", "홈페이지", "가맹본부(회사)", "브랜드", "브랜드관리번호", "사업자번호",
+                                         *EVIDENCE_COLS]:
                 if clean(v) == clean(label) and label not in col:
                     col[label] = ci
     get = lambda row, k: str(row[col[k]]).strip() if k in col and col[k] < len(row) else ""
@@ -597,13 +599,15 @@ def export_contact_targets(values, path):
         row = values[ri - 1]
         if not get(row, "홈페이지") or blank(get(row, "홈페이지")) or not get(row, "브랜드관리번호"):
             continue
-        if any(not blank(get(row, k)) for k in CONTACT_COLS + ["담당자이메일"]):
-            continue   # 담당자 정보가 하나라도 있으면 사람이 이미 확보한 행
+        contacts_empty = all(blank(get(row, k)) for k in CONTACT_COLS + ["담당자이메일"])
+        evidence_empty = any(blank(get(row, k)) for k in EVIDENCE_COLS)   # 근거 열이 아직 없으면 빈 것으로 봄
+        if not (contacts_empty or evidence_empty):
+            continue   # 담당자도 있고 근거도 다 있는 행
         out.append({"홈페이지": get(row, "홈페이지"), "가맹본부(회사)": get(row, "가맹본부(회사)"), "브랜드": get(row, "브랜드"),
                     "브랜드관리번호": get(row, "브랜드관리번호").split(",")[0].strip(),
                     "사업자번호": get(row, "사업자번호"), "시트 행": ri})
     pd.DataFrame(out).to_csv(path, index=False, encoding="utf-8-sig")
-    print(f"담당자 탐색 대상 {len(out):,}행 → {path}")
+    print(f"담당자·근거 탐색 대상 {len(out):,}행 → {path}")
 
 
 def new_brand_candidates(leads, present_ids, limit=None):
@@ -978,16 +982,28 @@ def main():
         if not args.contacts:
             ap.error("--only-contacts에는 --contacts가 필요합니다")
         actions, layout, notes = contact_only_plan(values, pd.read_csv(args.contacts, dtype=str))
-        print(f"연락처·홈페이지 근거 자동 기입 {len(notes)}행, 새 열 {len(layout['inserts'])}개")
+        print(f"연락처·홈페이지 근거 자동 기입 {len(notes)}행, 새 열 {len(layout['inserts'])}개 "
+              "(빈 칸만, 보라 배경. 담당자이메일은 자동 기입하지 않음)")
+        if len(notes):   # 칸별 개수만 보여 주고, 행별 내용은 미리보기 파일로
+            labels = notes["자동 기입"].str.findall(r"(?:^|, )([^=,]+)=").explode().str.strip()
+            print("  칸별: " + ", ".join(f"{k} {v}" for k, v in labels.value_counts().items()))
+        os.makedirs(config.OUTPUT_DIR, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        prev_path = os.path.join(config.OUTPUT_DIR, f"sync_preview_{stamp}.xlsx")
+        with pd.ExcelWriter(prev_path) as w:
+            (notes if len(notes) else pd.DataFrame(columns=["행", "브랜드", "자동 기입"])).to_excel(
+                w, sheet_name="담당자 자동 기입", index=False)
+        print(f"→ 미리보기: {prev_path}")
         if args.xlsx:
-            os.makedirs(config.OUTPUT_DIR, exist_ok=True)
-            out = os.path.join(config.OUTPUT_DIR, f"sync_test_{dt.datetime.now():%Y%m%d_%H%M%S}.xlsx")
+            out = os.path.join(config.OUTPUT_DIR, f"sync_test_{stamp}.xlsx")
             apply_xlsx(args.xlsx, args.sheet_name, actions, layout, out)
             print(f"→ 적용된 사본: {out}")
         elif args.apply and actions:
+            print("\n구글 시트에 반영 중…")
             apply_gsheet(sh, ws, actions, layout)
-        for action in actions:
-            print(action)
+            print("완료")
+        elif not args.apply:
+            print("\n(미리보기만 했습니다. 시트에 반영하려면 --apply 를 붙이세요)")
         return
 
     leads_path = args.leads or max(glob.glob(os.path.join(config.OUTPUT_DIR, "leads_*.csv")), key=os.path.getmtime)
