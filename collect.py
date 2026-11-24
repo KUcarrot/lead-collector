@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 import config
 import sources
 import transform as T
+import website_text as W
 from existing_sheet import read_sales_sheet
 
 OUT_COLS = [
@@ -30,7 +31,7 @@ OUT_COLS = [
     # 관리용 컬럼 (사업자번호·브랜드관리번호 = 판별 키, 시트에서는 숨겨도 됨)
     "사업자번호", "브랜드관리번호", "기준년도", "홈페이지_상태", "매칭방식",
     "변경내역", "최종확인일", "출처",
-]
+] + W.EVIDENCE_COLUMNS
 
 
 def log(msg):
@@ -88,7 +89,8 @@ def cmd_probe(args):
 # run
 # ---------------------------------------------------------------------------
 
-def collect_one(brand, hq_hint, master_row, match_how, year, store_rows=None, homepage=True, prev_row=None):
+def collect_one(brand, hq_hint, master_row, match_how, year, store_rows=None, homepage=True, prev_row=None,
+                keep_homepage_path=False):
     rec = {c: None for c in OUT_COLS}
     rec.update({"브랜드": brand, "기준년도": year, "매칭방식": match_how,
                 "최종확인일": dt.date.today().isoformat()})
@@ -125,7 +127,8 @@ def collect_one(brand, hq_hint, master_row, match_how, year, store_rows=None, ho
     # 정보공개서에 본부가 등록한 홈페이지가 있으면 그걸 쓰고 네이버 호출을 아낀다 (하루 25,000회 한도)
     ftc_hp = (master_row or {}).get("homepage")
     if ftc_hp and not T.is_blocked(str(ftc_hp).strip()):
-        rec["홈페이지"] = T.root_url(str(ftc_hp).strip())
+        rec["홈페이지"] = (W.normalize_url(ftc_hp) if keep_homepage_path
+                        else T.root_url(str(ftc_hp).strip()))
         rec["홈페이지_상태"] = "공정위등록(본부)"
         rec["출처"] = ", ".join(src + ["공정위-본부홈페이지"])
         return rec
@@ -137,7 +140,7 @@ def collect_one(brand, hq_hint, master_row, match_how, year, store_rows=None, ho
         hq = rec["가맹본부(회사)"] or hq_hint or ""
         local = sources.naver_local(rec["브랜드"])
         web = sources.naver_webkr(f"{rec['브랜드']} 공식 홈페이지")
-        url, status = T.pick_homepage(rec["브랜드"], hq, local, web)
+        url, status = T.pick_homepage(rec["브랜드"], hq, local, web, keep_path=keep_homepage_path)
         rec["홈페이지"], rec["홈페이지_상태"] = url, status
         src.append("네이버")
         if not rec["주소"]:  # 마스터에 주소가 없을 때만 지역검색 주소로 보완 (매장 주소일 수 있음)
@@ -250,16 +253,57 @@ def upload_gsheet(df):
     sh = gspread.service_account(filename=sa).open_by_key(config.GSHEET_SPREADSHEET_ID)
     try:
         ws = sh.worksheet(config.GSHEET_TAB_NAME)
-        ws.clear()
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(config.GSHEET_TAB_NAME, rows=len(df) + 10, cols=len(df.columns))
+    if ws.col_count < len(df.columns) or ws.row_count < len(df) + 1:
+        ws.resize(rows=max(ws.row_count, len(df) + 1), cols=max(ws.col_count, len(df.columns)))
     values = [list(df.columns)] + df.astype(object).where(df.notna(), "").values.tolist()
+    ws.clear()
     ws.update(values, "A1")
     log(f"구글 시트 '{config.GSHEET_TAB_NAME}' 탭에 {len(df)}행 업로드 완료")
 
 
+def add_website_evidence(records):
+    from concurrent.futures import ThreadPoolExecutor
+
+    verified = {"검증됨", "공정위등록(본부)", "Excel 지정"}
+    urls = [W.normalize_url(r.get("홈페이지")) if r.get("홈페이지_상태") in verified
+            else None for r in records]
+    unique = list(dict.fromkeys(url for url in urls if url))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        by_url = dict(zip(unique, pool.map(W.crawl_evidence, unique)))
+    for record, url in zip(records, urls):
+        if url:
+            record.update(by_url[url])
+        else:
+            status = "검증 URL 없음" if record.get("홈페이지_상태") not in verified else "수집 불가"
+            record.update(W.empty_evidence(status))
+
+
+def cmd_website_evidence(args):
+    from pathlib import Path
+
+    output = Path(args.output)
+    if output.suffix.lower() != ".xlsx" or output.resolve() == Path(args.workbook).resolve():
+        raise SystemExit("--output에는 원본과 다른 .xlsx 경로를 지정하세요")
+    records = [row for row in read_sales_sheet(args.workbook, args.sheet_name)
+               if row.get("홈페이지")]
+    records = records[:args.limit]
+    if not records:
+        raise SystemExit("Excel에서 홈페이지가 있는 영업 행을 찾지 못했습니다")
+    for row in records:
+        row.update({"홈페이지_상태": "Excel 지정", "출처": "영업 Excel"})
+    add_website_evidence(records)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(records, columns=[*OUT_COLS, "_row"]).rename(
+        columns={"_row": "원본 Excel 행"}
+    ).to_excel(output, index=False, sheet_name="홈페이지 근거")
+    log(f"Excel 홈페이지 {len(records)}건 검증 → {output}")
+
+
 def cmd_run(args):
     year = args.year
+    website_evidence = getattr(args, "website_evidence", False)
     log(f"[1/4] 공정위 브랜드 마스터 수집 (기준년도 {year})")
     master = sources.fetch_brand_master(year)
     log(f"  → {len(master)}개 브랜드")
@@ -286,7 +330,8 @@ def cmd_run(args):
         i, (brand, hq_hint, _sheet_row) = item
         m, how = T.match_brand(brand, hq_hint, index)
         rec = collect_one(brand, hq_hint, m, how, year, store_rows, homepage=not getattr(args, "no_homepage", False),
-                          prev_row=prev_by_no.get(str((m or {}).get("brand_no"))))
+                          prev_row=prev_by_no.get(str((m or {}).get("brand_no"))),
+                          keep_homepage_path=website_evidence)
         key = f"{rec['브랜드관리번호'] or ''}|{T.norm_brand(rec['브랜드'])}"
         rec["변경내역"] = T.diff_rows(rec, prev.get(key))
         if i % 100 == 0 or i == len(targets) or len(targets) <= 100:
@@ -296,6 +341,10 @@ def cmd_run(args):
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=config.NAVER_WORKERS) as ex:
         results = list(ex.map(work, enumerate(targets, 1)))  # 입력 순서 유지
+
+    if website_evidence:
+        log("검증된 홈페이지에서 교육·운영 지원 근거 수집")
+        add_website_evidence(results)
 
     log("[3/4] 저장")
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
@@ -338,9 +387,20 @@ def main():
     rn.add_argument("--no-homepage", action="store_true",
                     help="네이버 홈페이지 검색 생략 (공정위 데이터만, 가장 빠름)")
 
+    rn.add_argument("--website-evidence", action="store_true",
+                    help="검증된 홈페이지와 같은 사이트의 1단계 링크에서 영업 근거 수집")
+
+    ev = sub.add_parser("website-evidence", help="기존 영업 Excel의 홈페이지로 근거 수집 검증")
+    ev.add_argument("workbook")
+    ev.add_argument("--sheet-name")
+    ev.add_argument("--output", required=True)
+    ev.add_argument("--limit", type=int)
+
     args = p.parse_args()
+    if getattr(args, "limit", None) is not None and args.limit < 1:
+        p.error("--limit은 1 이상이어야 합니다")
     try:
-        {"probe": cmd_probe, "run": cmd_run}[args.cmd](args)
+        {"probe": cmd_probe, "run": cmd_run, "website-evidence": cmd_website_evidence}[args.cmd](args)
     except sources.ApiError as e:
         sys.exit(f"[중단] {e}")
 

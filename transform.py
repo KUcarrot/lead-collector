@@ -131,7 +131,7 @@ def root_url(url):
     return f"{p.scheme}://{p.netloc}/"
 
 
-def pick_homepage(brand, hq, local_items, web_items):
+def pick_homepage(brand, hq, local_items, web_items, *, keep_path=False):
     """
     지역·웹문서 검색 결과에서 공식 홈페이지 후보를 고른다.
     반환: (url, 상태) — 상태: 검증됨 / 후보(확인필요) / 미발견
@@ -143,7 +143,7 @@ def pick_homepage(brand, hq, local_items, web_items):
         if not url or is_blocked(url):
             return
         d = domain_of(url)
-        c = cands.setdefault(d, {"url": root_url(url), "score": 0, "src": set()})
+        c = cands.setdefault(d, {"url": root_url(url), "original": url, "score": -1, "src": set()})
         c["src"].add(src)
         t = norm_brand(title)
         path_depth = len([x for x in urlparse(url).path.split("/") if x])
@@ -154,7 +154,9 @@ def pick_homepage(brand, hq, local_items, web_items):
             score += 1
         if path_depth <= 1:
             score += 1
-        c["score"] = max(c["score"], score)
+        if score > c["score"] or (score == c["score"] and path_depth and not urlparse(c["original"]).path.strip("/")):
+            c["score"] = score
+            c["original"] = url
 
     for it in local_items or []:
         add(it.get("link"), it.get("title"), "local")
@@ -167,7 +169,7 @@ def pick_homepage(brand, hq, local_items, web_items):
         c["score"] += len(c["src"])  # 지역·웹문서 양쪽에서 나오면 가산
     best = max(cands.values(), key=lambda c: c["score"])
     status = "검증됨" if (best["score"] >= 4 and len(best["src"]) == 2) else "후보(확인필요)"
-    return best["url"], status
+    return best["original" if keep_path else "url"], status
 
 
 # ---------------------------------------------------------------------------

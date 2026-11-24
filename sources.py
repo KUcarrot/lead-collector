@@ -1,11 +1,13 @@
 """외부 데이터 소스 호출: 공공데이터포털(공정위) API, NAVER API HUB."""
 
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
@@ -17,6 +19,39 @@ TIMEOUT = 20
 
 class ApiError(RuntimeError):
     pass
+
+
+def fetch_public_html(url, host):
+    """같은 공개 호스트로의 리디렉션만 따라가며 HTML을 읽는다."""
+    try:
+        with requests.Session() as session:
+            for _ in range(6):
+                parsed = urlsplit(url)
+                name = parsed.hostname or ""
+                if (parsed.scheme not in ("http", "https") or name.removeprefix("www.") != host
+                        or parsed.username is not None or parsed.port not in (None, 80, 443)):
+                    raise ApiError("동일 사이트의 공개 HTTP(S) 주소가 아닙니다")
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                addresses = socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)
+                if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
+                    raise ApiError("공개 IP 주소가 아닙니다")
+                with session.get(url, timeout=(5, 8), stream=True, allow_redirects=False,
+                                 headers={"User-Agent": "Mozilla/5.0 (compatible; wesop lead collector)"}) as response:
+                    if response.is_redirect:
+                        url = urljoin(url, response.headers["Location"])
+                        continue
+                    response.raise_for_status()
+                    if "html" not in response.headers.get("Content-Type", "").lower():
+                        raise ApiError("HTML 응답이 아닙니다")
+                    body = bytearray()
+                    for chunk in response.iter_content(chunk_size=32768):
+                        body.extend(chunk)
+                        if len(body) > 2_500_000:
+                            raise ApiError("HTML 응답 크기 제한 초과")
+                    return response.url, bytes(body)
+    except (requests.RequestException, OSError, ValueError) as error:
+        raise ApiError(type(error).__name__) from error
+    raise ApiError("리디렉션 한도 초과")
 
 
 def _check_todo(value, name):
