@@ -6,13 +6,81 @@ SKILL.md v0.4 검증 전략 → 코드 구현.
   SPA/차단 판정 시 Playwright 렌더링 자동 전환, 개인 이메일 수집 금지.
 """
 import csv, json, os, re, sys, hashlib, pathlib, datetime
-from urllib.parse import urlparse, urljoin
+from urllib.parse import unquote, urldefrag, urlparse, urljoin
 import requests
 from bs4 import BeautifulSoup
 
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
 TIMEOUT = 15
 MIN_TEXT_LEN = 1000  # 이보다 짧으면 SPA/차단 의심 → 렌더링 전환
+MAX_PAGES = 10
+LINK_HINTS = (("가맹", "창업", "교육", "지원", "franchise", "startup"),
+              ("브랜드", "brand", "about"))
+EVIDENCE_PATTERNS = {
+    "education": (re.compile(r"교육(?!\s*비)|실습"), re.compile(r"점주|가맹|조리|위생|발주|운영|현장|본사|직원|제조")),
+    "support": (re.compile(r"[슈수]퍼\s*바이[저져징]|바이[저져]|\bSV\b|코칭|(?:현장|오픈|개점|운영)\s*(?:지원|관리|점검)|매장\s*(?:방문|점검)", re.I),
+                re.compile(r"지원|서포트|방문|점검|관리|지도|케어|코칭|바이징")),
+}
+
+
+def site_host(url):
+    return (urlparse(url).hostname or "").lower().removeprefix("www.")
+
+
+def page_key(url):
+    p = urlparse(url)
+    return site_host(url), p.path.rstrip("/"), p.query
+
+
+def evidence_links(html, url):
+    links = {}
+    for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+        href = a["href"].strip()
+        if not href or href.startswith("#"):
+            continue
+        try:
+            target = urldefrag(urljoin(url, href))[0]
+            p = urlparse(target)
+            if p.scheme not in ("http", "https") or site_host(target) != site_host(url) or p.username:
+                continue
+        except ValueError:
+            continue
+        if re.search(r"\.(?:pdf|zip|jpe?g|png|xlsx?)$|/(?:login|logout|admin)(?:/|$)", p.path, re.I):
+            continue
+        label = (a.get_text(" ", strip=True) + " " + unquote(p.path) + " " + unquote(p.query)).lower()
+        for priority, hints in enumerate(LINK_HINTS):
+            if any(word in label for word in hints):
+                links[target] = min(priority, links.get(target, priority))
+                break
+    return links.items()
+
+
+def page_evidence(html, url, best):
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.select("script, style, nav, header, footer, form, noscript"):
+        tag.decompose()
+    for tag in soup.select("p, li, tr, dd, div"):
+        if tag.name == "div" and tag.find(["div", "p", "li", "tr", "dd"]):
+            continue
+        text = " ".join(" ".join(tag.stripped_strings).split())
+        if len(text) < 8 or "@" in text:
+            continue
+        for signal, (keyword, context) in EVIDENCE_PATTERNS.items():
+            match = keyword.search(text)
+            if not match or not context.search(text):
+                continue
+            if signal == "support" and not re.search(r"가맹점|매장|점주|오픈|개점|현장", text):
+                continue
+            sentences = re.split(r"(?<=[.!?。])\s+", text)
+            snippet = next((s for s in sentences if len(s) <= 100 and keyword.search(s) and context.search(s)), "")
+            if not snippet:
+                start = max(0, min(match.start() - 35, len(text) - 100))
+                snippet = text[start:start + 100].strip()
+                if start and " " in snippet[:15]:
+                    snippet = snippet.split(" ", 1)[1]
+            score = len(set(context.findall(snippet))) + len(set(keyword.findall(snippet)))
+            if signal not in best or score > best[signal][0]:
+                best[signal] = (score, snippet, url)
 
 # 폴백 AI가 발견한 서브페이지 URL 패턴(역전파): 폴백 성공 경로를 코드에 포장
 SUBPAGE_HINTS = ("/about", "/doc/company1.php", "/doc/franchise1.php", "/doc/franchise3.php",
@@ -64,11 +132,11 @@ def render(url: str) -> tuple[str | None, str]:
         with sync_playwright() as p:
             b = p.chromium.launch(headless=True)
             pg = b.new_page(user_agent=UA["User-Agent"])
-            pg.goto(url, timeout=25000, wait_until="networkidle")
+            pg.goto(url, timeout=25000, wait_until="domcontentloaded")
             pg.wait_for_timeout(1200)  # 동적 콘텐츠 여유
-            html = pg.content()
+            html, final = pg.content(), pg.url
             b.close()
-            return html, url
+            return html, final
     except Exception:
         return None, url
 
@@ -94,6 +162,11 @@ def parse_page(html: str, base_url: str) -> dict:
 
     seen_em = set()
     seen_ex = set()
+    if NO_EMAIL:
+        # 주소는 저장하지 않고, 업무용 이메일이 이 페이지에 '있는지'만 표시 (사람이 열어 보고 직접 복사)
+        result["email_on_page"] = any(
+            m.group(0).lower().split("@")[1] not in PERSONAL_EMAIL_DOMAINS | NEWS_DOMAINS
+            for m in EMAIL_RE.finditer(ftext + " " + body_text))
     for em in ([] if NO_EMAIL else EMAIL_RE.findall(ftext) + EMAIL_RE.findall(body_text)):
         e = em.lower()
         dom = e.split("@")[1]
@@ -172,11 +245,27 @@ def is_same_person(officer: dict | None, ceo: str | None) -> bool:
 def find_company(url: str, company: str = "", brand: str = "") -> dict:
     rec = {"company": company or urlparse(url).netloc, "brand": brand, "url": url,
            "emails": [], "phones": [], "officer": None, "form_links": [],
-           "ceo": None, "biz_no": None, "method": None, "status": "failed"}
+           "ceo": None, "biz_no": None, "method": None, "status": "failed", "email_pages": []}
+
+    visited, cached, best = set(), {}, {}
+
+    def visit(target, browser=False):
+        key = page_key(target)
+        cache_key = target, browser
+        if cache_key in cached:
+            return cached[cache_key]
+        if key not in visited and len(visited) >= MAX_PAGES:
+            return None, target
+        visited.add(key)
+        result = (render if browser else fetch)(target)
+        cached[cache_key] = result
+        if result[0]:
+            cached.setdefault((result[1], browser), result)
+        return result
 
     html = final = None
     for u in normalize_url(url):  # https → http 재시도
-        html, final = fetch(u)
+        html, final = visit(u)
         if html:
             rec["method"] = "static"
             break
@@ -186,7 +275,7 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
             html = None  # 렌더링 전환
 
     if not html:
-        html, final = render(url)  # SPA/차단 → Playwright 전환
+        html, final = visit(normalize_url(url)[0], browser=True)  # SPA/차단 → Playwright 전환
         if html:
             rec["method"] = "rendered"
 
@@ -195,7 +284,7 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
         base = final or url
         for hint in SUBPAGE_HINTS:
             cand = urljoin(base, hint)
-            sh, sfinal = fetch(cand)
+            sh, sfinal = visit(cand)
             if sh:
                 stext = BeautifulSoup(sh, "html.parser").get_text(" ", strip=True)
                 if len(stext) > MIN_TEXT_LEN and not looks_blocked(sh, stext):
@@ -208,19 +297,22 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
         return rec
 
     parsed = parse_page(html, final)
+    page_evidence(html, final, best)
     rec.update({k: parsed[k] for k in ("emails", "phones", "form_links", "ceo", "biz_no") if parsed.get(k)})
+    if parsed.get("email_on_page"):
+        rec["email_pages"].append(final or url)
 
     # 개인정보처리방침: 링크 href뿐 아니라 **메인 페이지 본문에 방침 전문이 포함된 경우**(모달·아코디언)도 처리 — 두찜 사례
     officer = None
     if parsed.get("privacy_url"):
-        phtml, _ = fetch(parsed["privacy_url"])
+        phtml, _ = visit(parsed["privacy_url"])
         if phtml:
             text = BeautifulSoup(phtml, "html.parser").get_text(" ", strip=True)
             if len(text) < MIN_TEXT_LEN:
-                phtml, _ = render(parsed["privacy_url"])  # 방침 페이지도 SPA면 렌더링
+                phtml, _ = visit(parsed["privacy_url"], browser=True)  # 방침 페이지도 SPA면 렌더링
                 text = BeautifulSoup(phtml, "html.parser").get_text(" ", strip=True) if phtml else ""
         else:
-            phtml, _ = render(parsed["privacy_url"])
+            phtml, _ = visit(parsed["privacy_url"], browser=True)
             text = BeautifulSoup(phtml, "html.parser").get_text(" ", strip=True) if phtml else ""
         if text and len(text) >= MIN_TEXT_LEN:
             officer = extract_privacy_officer(phtml)
@@ -237,10 +329,12 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
         base = final or url
         for hint in SUBPAGE_HINTS:
             cand = urljoin(base, hint)
-            sh, _ = fetch(cand)
+            sh, _ = visit(cand)
             if not sh:
                 continue
             sp = parse_page(sh, cand)
+            if sp.get("email_on_page") and cand not in rec["email_pages"]:
+                rec["email_pages"].append(cand)
             for e in sp["emails"]:
                 if e["email"] not in [x["email"] for x in rec["emails"]]:
                     rec["emails"].append(e)
@@ -254,7 +348,7 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
                     rec["phones"].append(p)
             if sp.get("officer") and not rec.get("officer"):
                 rec["officer"] = sp["officer"]
-            if rec["emails"] or rec["phones"] or rec.get("excluded_emails"):
+            if rec["emails"] or rec["phones"] or rec.get("excluded_emails") or rec["email_pages"]:
                 rec["status"] = "ok"
                 rec["method"] = rec.get("method", "static") + "+subpage"
                 break
@@ -267,7 +361,33 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
         rec["officer"]["dual_role"] = True
 
     # 최종 판정: 서브페이지 탐색 결과 반영 후 재평가
-    rec["status"] = "ok" if (rec["emails"] or rec["phones"] or rec["officer"]) else "no_contact_found"
+    rec["status"] = "ok" if (rec["emails"] or rec["phones"] or rec["officer"] or rec["email_pages"]) else "no_contact_found"
+    pending = [(priority, 1, target) for target, priority in evidence_links(html, final)]
+    scanned = {page_key(final)}
+    while pending:
+        pending.sort(key=lambda item: item[:2])
+        _, depth, target = pending.pop(0)
+        key = page_key(target)
+        if key in scanned:
+            continue
+        if key not in visited and len(visited) >= MAX_PAGES:
+            break
+        scanned.add(key)
+        body, actual = visit(target)
+        if body and site_host(actual) != site_host(final):
+            continue
+        if not body or looks_blocked(body, BeautifulSoup(body, "html.parser").get_text(" ", strip=True)):
+            dynamic, dynamic_url = visit(target, browser=True)
+            if dynamic:
+                body, actual = dynamic, dynamic_url
+        if not body or site_host(actual) != site_host(final):
+            continue
+        scanned.add(page_key(actual))
+        page_evidence(body, actual, best)
+        if depth < 2:
+            pending.extend((priority, depth + 1, link) for link, priority in evidence_links(body, actual))
+
+    rec["evidence"] = {signal: f"{snippet} | {source}" for signal, (_, snippet, source) in best.items()}
     return rec
 
 
@@ -275,6 +395,14 @@ def find_company(url: str, company: str = "", brand: str = "") -> dict:
 COL_URL = ("url", "홈페이지")
 COL_COMPANY = ("company", "가맹본부(회사)")
 COL_BRAND = ("brand", "브랜드")
+
+
+def url_key(url: str) -> str:
+    """같은 사이트인지 비교하는 키: 도메인(대소문자 구분 없음)만 소문자로, 경로는 그대로, 끝의 '/'와 공백 제거.
+    http://WWW.Example.com/ 과 http://www.example.com 은 같은 키, /Brand 와 /brand 는 다른 키."""
+    u = re.sub(r"\s+", "", url or "")
+    p = urlparse(u if "://" in u else "http://" + u)
+    return f"{p.scheme.lower()}://{p.netloc.lower()}{p.path.rstrip('/')}" + (f"?{p.query}" if p.query else "")
 
 
 def pick(r: dict, names: tuple) -> str:
@@ -314,7 +442,7 @@ def main():
         for r in rows:
             u = pick(r, COL_URL)
             if u:
-                jobs.setdefault(u.lower().rstrip("/"), (u, pick(r, COL_COMPANY), pick(r, COL_BRAND)))
+                jobs.setdefault(url_key(u), (u, pick(r, COL_COMPANY), pick(r, COL_BRAND)))
         print(f"고유 홈페이지 {len(jobs):,}곳을 {args.workers}개씩 동시에 방문합니다" + (" (이메일 제외)" if NO_EMAIL else ""), flush=True)
         with ProcessPoolExecutor(max_workers=args.workers) as ex:
             futs = {k: ex.submit(find_company, *v) for k, v in jobs.items()}
@@ -334,10 +462,11 @@ def main():
             n_skip += 1
             continue
         company, brand = pick(r, COL_COMPANY), pick(r, COL_BRAND)
-        key = url.lower().rstrip("/")
+        key = url_key(url)
         if key not in done:
             done[key] = pre.get(key) or find_company(url, company, brand)
-        rec = dict(done[key], brand=brand)   # 같은 본부의 여러 브랜드가 같은 홈페이지를 쓰면 한 번만 방문
+        # 같은 홈페이지는 한 번만 방문하되, 회사명·브랜드·주소는 이 행의 값으로 (다른 회사 행에 앞 행 값이 붙지 않게, PR #2)
+        rec = dict(done[key], company=company or urlparse(url).netloc, brand=brand, url=url)
         # 상세 근거 파일: 브랜드관리번호가 있으면 그걸로 (회사명이 같아도 덮어쓰지 않게)
         fname = safe_name((r.get("브랜드관리번호") or "").strip() or f"{rec['company']}_{brand}")
         (outdir / f"{fname}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -353,13 +482,17 @@ def main():
             "자동화_책임자": ((rec["officer"] or {}).get("name", "") + (" (" + (rec["officer"] or {}).get("title", "") + ")" if (rec["officer"] or {}).get("title") else "")) or "",
             "자동화_사업자번호": rec.get("biz_no") or "",
             "자동화_문의URL": "; ".join(rec["form_links"][:2]),
+            "자동화_이메일페이지": "; ".join(rec.get("email_pages", [])[:2]),   # 이메일이 적힌 페이지 (주소는 저장 안 함)
+            "자동화_교육근거": rec.get("evidence", {}).get("education", ""),
+            "자동화_지원근거": rec.get("evidence", {}).get("support", ""),
             "자동화_출처": "; ".join(u for u in src_urls if u)[:300],
             "자동화_실행일": datetime.date.today().isoformat(),
             # 내부용 (시트 미반영, 연동 참고)
             "company": rec["company"], "brand": brand, "method": rec["method"],
             "dual_role": (rec["officer"] or {}).get("dual_role", ""), "ceo": rec.get("ceo"),
-            **passthrough,
         })
+        for column, value in passthrough.items():   # 입력 CSV 컬럼이 결과 컬럼을 덮어쓰지 않게 (PR #2)
+            summary[-1].setdefault(column, value)
         if args.workers <= 1:
             print(f"[{rec['status']}] {rec['company']} / {brand} method={rec['method']} emails={len(rec['emails'])} officer={rec['officer'] and rec['officer']['name']}")
     if n_skip:

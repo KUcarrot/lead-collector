@@ -1,13 +1,11 @@
 """외부 데이터 소스 호출: 공공데이터포털(공정위) API, NAVER API HUB."""
 
-import ipaddress
 import json
 import os
 import re
-import socket
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote
 
 import requests
 
@@ -19,39 +17,6 @@ TIMEOUT = 20
 
 class ApiError(RuntimeError):
     pass
-
-
-def fetch_public_html(url, host):
-    """같은 공개 호스트로의 리디렉션만 따라가며 HTML을 읽는다."""
-    try:
-        with requests.Session() as session:
-            for _ in range(6):
-                parsed = urlsplit(url)
-                name = parsed.hostname or ""
-                if (parsed.scheme not in ("http", "https") or name.removeprefix("www.") != host
-                        or parsed.username is not None or parsed.port not in (None, 80, 443)):
-                    raise ApiError("동일 사이트의 공개 HTTP(S) 주소가 아닙니다")
-                port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                addresses = socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)
-                if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
-                    raise ApiError("공개 IP 주소가 아닙니다")
-                with session.get(url, timeout=(5, 8), stream=True, allow_redirects=False,
-                                 headers={"User-Agent": "Mozilla/5.0 (compatible; wesop lead collector)"}) as response:
-                    if response.is_redirect:
-                        url = urljoin(url, response.headers["Location"])
-                        continue
-                    response.raise_for_status()
-                    if "html" not in response.headers.get("Content-Type", "").lower():
-                        raise ApiError("HTML 응답이 아닙니다")
-                    body = bytearray()
-                    for chunk in response.iter_content(chunk_size=32768):
-                        body.extend(chunk)
-                        if len(body) > 2_500_000:
-                            raise ApiError("HTML 응답 크기 제한 초과")
-                    return response.url, bytes(body)
-    except (requests.RequestException, OSError, ValueError) as error:
-        raise ApiError(type(error).__name__) from error
-    raise ApiError("리디렉션 한도 초과")
 
 
 def _check_todo(value, name):
@@ -164,6 +129,38 @@ def data_go_kr_get(url, params, max_pages=None):
             break
         page += 1
     return all_rows
+
+
+def count_rows(url, params):
+    """API 결과 전체 건수(totalCount)만 확인 (1건만 요청)."""
+    key = (os.environ.get("DATA_GO_KR_KEY") or "").strip().strip('"').strip("'")
+    if "%" in key:
+        key = unquote(key)
+    c = config.DATA_GO_KR_COMMON
+    p = {c["key_param"]: key, c["page_param"]: 1, c["size_param"]: 1, c["type_param"]: c["type_value"], **params}
+    r = SESSION.get(url, params=p, timeout=TIMEOUT)
+    if r.status_code != 200:
+        raise ApiError(f"HTTP {r.status_code}: {r.text[:200]}")
+    return parse_data_go_kr(r.text)[1] or 0
+
+
+def latest_year(log=print):
+    """정보공개서가 충분히 쌓인 가장 최근 기준년도.
+    최근 3개 연도의 브랜드 수를 보고, 가장 많은 해의 95% 이상인 해 중 가장 최근 해를 고른다
+    (새 연도는 등록이 진행 중이라 한동안 브랜드 수가 적음)."""
+    import datetime as _dt
+    api = config.BRAND_MASTER_API
+    now = _dt.date.today().year
+    counts = {}
+    for y in (now - 2, now - 1, now):
+        try:
+            counts[y] = count_rows(api["url"], {api["year_param"]: y, **api["extra_params"]})
+        except ApiError:
+            counts[y] = 0
+    top = max(counts.values()) or 1
+    year = max(y for y, n in counts.items() if n >= 0.95 * top)
+    log("  기준년도 자동 선택: " + ", ".join(f"{y}년 {n:,}개" for y, n in counts.items()) + f" → {year}")
+    return year
 
 
 def _map_fields(rows, field_map):
