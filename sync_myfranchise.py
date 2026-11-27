@@ -1,0 +1,563 @@
+"""마이프차 탭(0-1) + 공정위+마이프차 탭(0-2) 만들기. 영업 시트(0. 탭)는 읽기만 하고 바꾸지 않는다.
+
+    python sync_myfranchise.py            # 미리보기: output/통합_미리보기.xlsx 만 만듦 (시트는 그대로)
+    python sync_myfranchise.py --apply    # 영업 시트 오른쪽에 '0-1. 마이프차 영업시트'·'0-2. 공정위+마이프차' 탭을 통째로 새로 씀
+
+    담당자 탐색까지 (run_all.sh 6단계와 같음):
+    python sync_myfranchise.py --export-contact-targets output/mf_contact_targets.csv   # 담당자가 빈 브랜드 (매장수 20~100)
+    python find_contacts.py output/mf_contact_targets.csv --no-email --workers 8 && mv output/summary.csv output/mf_summary.csv
+    python sync_myfranchise.py --contacts output/mf_summary.csv --apply
+
+- 0-1. 마이프차 영업시트: 행 = 마이프차 '브랜드 탐색' 브랜드 (매번 새로 수집, 받은 엑셀과 같은 목록).
+  마이프차 정보 + 담당자 칸 (표시매장수 오른쪽)
+- 0-2. 공정위+마이프차: 행 = 영업 시트(0. 탭) 브랜드 + 영업 시트에 없는 마이프차 브랜드. '기준' 칸 = 공통 / 기존 / 마이프차
+    · 공통: 영업 시트에도 마이프차에도 있는 브랜드 → 영업 시트 값 그대로 + 마이프차 정보(표시매장수·창업비용·마이프차 URL 등)
+    · 기존: 영업 시트에만 있는 브랜드 → 마이프차 정보 칸은 '-' 
+    · 마이프차: 공정위 정보(본사·사업자번호·주소·홈페이지·업종·매장수)는 그 브랜드가 들어 있는 **가장 최신 연도**
+      공정위 자료에서 (올해+1 → 올해 → 이전 3년 순서). 예: 홍미마라&떡볶이 2026년, 3분마트 2024년 → '공정위 기준년도' 칸
+    · 연결 기준: 공정위 브랜드관리번호(BRD_20210000552) ↔ 마이프차 사이트등록번호(20210552) — 연도와 일련번호가 같음
+    · 번호는 같은데 브랜드명이 많이 다르면 '비고' 칸에 다른 쪽 브랜드명을 적음 (사람이 확인)
+    · 공정위 자료가 어느 해에도 없으면 공정위 칸은 비고 매장수만 마이프차 값
+
+담당자 칸 (두 탭 공통): 칸마다 빈 칸만 이 순서로 채운다
+    ① 0-1 탭에 이미 적혀 있던 값 (지난 갱신 결과·사람이 고친 값 유지)
+    ② 영업 시트(0. 탭)에 같은 브랜드관리번호로 적힌 값
+    ③ find_contacts.py 홈페이지 탐색 결과 (영업 시트와 같은 규칙: 이메일 주소는 적지 않고 이메일 확인 페이지만)
+
+두 탭은 매번 통째로 다시 쓴다. 0-1 탭의 담당자 칸은 다음 갱신 때도 유지되지만, 그 밖의 칸을 고친 내용은 사라진다.
+"""
+import argparse
+import difflib
+import datetime as dt
+import glob
+import html
+import os
+import re
+
+import pandas as pd
+
+import config
+
+MF_TAB = getattr(config, "GSHEET_MF_TAB", "0-1. 마이프차 영업시트")
+MERGED_TAB = getattr(config, "GSHEET_MERGED_TAB", "0-2. 공정위+마이프차")
+CONTACT_LABELS = ["담당자", "직책", "부서", "담당자연락처", "담당자이메일", "이메일 확인 페이지"]
+CONTACT_SRC = "담당자 출처"
+FTC_FIELDS = ["가맹본부(회사)", "사업자번호", "브랜드관리번호", "업종", "주소", "홈페이지", "매장수 (개)", "가맹점수", "직영점수"]
+MF_COLS = [
+    "마이프차 브랜드ID", "브랜드", "가맹본부(회사)", "마이프차 본사ID", "업종(마이프차)", "세부업종(마이프차)",
+    "가맹점수(마이프차)", "직영점수(마이프차)", "표시매장수(마이프차)", *CONTACT_LABELS, CONTACT_SRC, "홈페이지",
+    "창업비용(만원)", "창업비용 구간", "사이트등록번호", "브랜드관리번호", "정보공개서 갱신일", "가맹사업 시작일",
+    "마이프차 URL", "수집일",
+]
+MERGED_COLS = [
+    "기준", "가맹본부(회사)", "사업자번호", "브랜드", "브랜드관리번호", "홈페이지", "주소", "변경이전주소", "주소(대분류)", "업종",
+    "매장수 (개)", "가맹점수", "직영점수", "표시매장수(마이프차)", "창업비용(만원)", "창업비용 구간",
+    "정보공개서 갱신일", "가맹사업 시작일", *CONTACT_LABELS, CONTACT_SRC,
+    "마이프차 URL", "공정위 기준년도", "비고", "갱신일",
+]
+SALES_COLS = ["가맹본부(회사)", "사업자번호", "브랜드", "브랜드관리번호", "홈페이지", "주소", "변경이전주소", "주소(대분류)", "업종",
+              "매장수 (개)", "가맹점수", "직영점수", *CONTACT_LABELS]
+MF_INFO = ["표시매장수(마이프차)", "창업비용(만원)", "창업비용 구간", "정보공개서 갱신일", "가맹사업 시작일", "마이프차 URL"]
+NO_VALUE = "-"   # 0-2 탭: 마이프차 정보가 없는 칸 (기존 브랜드 중 마이프차에 없는 브랜드 등)
+STORE_RANGE = (20, 100)   # 담당자 탐색 대상: 표시매장수 범위 (영업 시트 신규 브랜드 기준과 같음)
+
+
+# ---------------------------------------------------------------------------
+# 공통
+# ---------------------------------------------------------------------------
+
+def ftc_key(brand_no):
+    d = re.sub(r"\D", "", str(brand_no or ""))
+    return f"{d[:4]}-{int(d[4:])}" if len(d) > 4 else ""
+
+
+def _n(x):
+    return re.sub(r"[^0-9a-z가-힣]", "", str(x).lower())
+
+
+def same_name(a, b):
+    """번호로 연결된 두 브랜드명이 같은 브랜드로 볼 만한지 (한쪽이 다른 쪽을 포함하거나 60% 이상 비슷)."""
+    a, b = _n(a), _n(b)
+    if not a or not b:
+        return True
+    return a in b or b in a or difflib.SequenceMatcher(None, a, b).ratio() >= 0.6
+
+
+def latest(pattern):
+    files = sorted(glob.glob(os.path.join(config.OUTPUT_DIR, pattern)))
+    if not files:
+        raise SystemExit(f"{config.OUTPUT_DIR}/{pattern} 파일이 없습니다. 먼저 수집을 실행하세요.")
+    return files[-1]
+
+
+def load_ftc(path=None):
+    path = path or (os.path.join(config.OUTPUT_DIR, "latest.csv")
+                    if os.path.exists(os.path.join(config.OUTPUT_DIR, "latest.csv")) else latest("leads_*.csv"))
+    df = pd.read_csv(path, dtype=str, encoding="utf-8-sig").fillna("")
+    df["_key"] = df["브랜드관리번호"].map(ftc_key)
+    return df, path
+
+
+def load_mf(path=None):
+    path = path or (os.path.join(config.OUTPUT_DIR, "myfranchise_latest.csv")
+                    if os.path.exists(os.path.join(config.OUTPUT_DIR, "myfranchise_latest.csv")) else latest("myfranchise_*.csv"))
+    return pd.read_csv(path, dtype=str, encoding="utf-8-sig").fillna(""), path
+
+
+def _brno(v):
+    d = re.sub(r"\D", "", str(v or ""))
+    return f"{d[:3]}-{d[3:5]}-{d[5:]}" if len(d) == 10 else str(v or "")
+
+
+def _home(v):
+    import transform
+    v = str(v or "").strip()
+    if not v or transform.is_blocked(v):
+        return ""
+    return v if "://" in v else "http://" + v
+
+
+def _s(v):
+    return "" if v is None else str(v)
+
+
+# ---------------------------------------------------------------------------
+# 공정위: 브랜드마다 가장 최신 연도 자료
+# ---------------------------------------------------------------------------
+
+def ftc_year_all(year):
+    """year년 공정위 자료 전체 → {key: 공정위 칸}. 매장수도 같은 연도 자료.
+    한 연도 자료를 받는 데 몇 분 걸리므로, 같은 날 받은 결과는 output/ftc_year_{year}_{날짜}.json 을 다시 쓴다."""
+    import json
+    cache = os.path.join(config.OUTPUT_DIR, f"ftc_year_{year}_{dt.date.today():%Y%m%d}.json")
+    if os.path.exists(cache):
+        with open(cache, encoding="utf-8") as fh:
+            allmap = json.load(fh)
+    else:
+        import sources
+        import transform
+        rows = sources.fetch_brand_master(year)
+        stores = sources.fetch_all_store_counts(year) if rows else {}   # 약 200회 호출
+        allmap = {}
+        for r in rows:
+            k = ftc_key(r.get("brand_no"))
+            if not k or k in allmap:
+                continue
+            sc = transform.aggregate_store_counts(stores.get(str(r.get("brand_no") or ""), []))
+            allmap[k] = {
+                "가맹본부(회사)": html.unescape(_s(r.get("hq_name"))), "사업자번호": _brno(r.get("brno")),
+                "브랜드관리번호": _s(r.get("brand_no")), "_브랜드": html.unescape(_s(r.get("brand_name"))),
+                "업종": " > ".join(x for x in (r.get("industry_l"), r.get("industry_m")) if x),
+                "주소": html.unescape(_s(r.get("address"))), "홈페이지": _home(r.get("homepage")),
+                "매장수 (개)": _s(sc.get("매장수 (개)")), "가맹점수": _s(sc.get("가맹점수")), "직영점수": _s(sc.get("직영점수")),
+                "공정위 기준년도": str(year),
+            }
+        os.makedirs(config.OUTPUT_DIR, exist_ok=True)
+        with open(cache, "w", encoding="utf-8") as fh:
+            json.dump(allmap, fh, ensure_ascii=False)
+    return allmap
+
+
+def ftc_years(ftc, years_before=3, newer=True):
+    """공정위 자료를 최신 연도부터: [(연도, {key: 공정위 칸})]. 올해는 영업 시트용 수집 결과(leads) 그대로."""
+    base = int(pd.to_numeric(ftc["기준년도"], errors="coerce").max())
+    base_map = {r["_key"]: {**{f: r.get(f, "") for f in FTC_FIELDS}, "_브랜드": r.get("브랜드", ""),
+                            "공정위 기준년도": r.get("기준년도", "") or str(base)}
+                for r in ftc.to_dict("records") if r["_key"]}
+    out = []
+    for y in ([base + 1] if newer else []) + [base] + list(range(base - 1, base - 1 - years_before, -1)):
+        if y == base:
+            out.append((y, base_map))
+            continue
+        try:
+            got = ftc_year_all(y)
+        except Exception as e:  # noqa: BLE001  (그 해 자료가 아직 없거나 API 오류 → 건너뜀)
+            print(f"  {y}년 자료 건너뜀: {type(e).__name__} {e}", flush=True)
+            continue
+        if got:
+            out.append((y, got))
+        print(f"  {y}년 자료 {len(got):,}개 브랜드", flush=True)
+    return out
+
+
+def ftc_latest(keys, years):
+    """브랜드(key)마다 가장 최신 연도 공정위 자료 → {key: 공정위 칸}."""
+    found = {}
+    for _, m in years:
+        for k in keys - set(found):
+            if k in m:
+                found[k] = m[k]
+    return found
+
+
+def _hq(x):
+    return _n(re.sub(r"\(주\)|㈜|주식회사|\(유\)|유한회사", "", str(x or "")))
+
+
+HQ_FIELDS = ["가맹본부(회사)", "사업자번호", "홈페이지", "주소"]   # 본사 단위 정보 (브랜드가 여러 개인 본사도 같음)
+
+
+def name_index(years, mf):
+    """정규화한 브랜드명 → 공정위 key 목록 (최신 연도 우선) / 마이프차 레코드 목록. 번호 없는 영업 시트 행을 이름으로 잇는 데 쓴다."""
+    ftc_names = {}
+    for _, m in years:
+        for k, v in m.items():
+            ks = ftc_names.setdefault(_n(v.get("_브랜드")), [])
+            if k not in ks:
+                ks.append(k)
+    mf_names = {}
+    for r in mf.to_dict("records"):
+        mf_names.setdefault(_n(r["브랜드"]), []).append(r)
+    hq_names = {}
+    for _, m in years:
+        for k, v in m.items():
+            ks = hq_names.setdefault(_hq(v.get("가맹본부(회사)")), [])
+            if k not in ks:
+                ks.append(k)
+    return ftc_names, mf_names, hq_names
+
+
+def resolve_sales(sales, ftc_names, mf_names, hq_names, ftc_map_all):
+    """영업 시트 행마다 연결 key:
+    ① 브랜드관리번호가 있으면 그것 (_match='번호')
+    ② 없으면 브랜드명(없으면 가맹본부 칸 글자)이 공정위·마이프차 브랜드명과 정확히 같고 후보가 하나일 때 (_match='이름')
+    ③ 그래도 없으면 가맹본부 이름이 공정위 본사명과 정확히 같을 때 (_match='본사'):
+       그 본사 브랜드가 하나뿐이거나 브랜드명이 비슷한 브랜드가 하나면 그 브랜드로, 아니면 본사 정보(사업자번호·주소·홈페이지)만"""
+    n_name = 0
+    for r in sales:
+        r["_keys"] = [ftc_key(x) for x in r["브랜드관리번호"].split(",") if ftc_key(x)]
+        r["_mfid"], r["_match"], r["_name"] = "", "번호" if r["_keys"] else "", ""
+        if r["_keys"]:
+            continue
+        for name in (r["브랜드"], r["가맹본부(회사)"]):
+            nn = _n(name)
+            if len(nn) < 2:
+                continue
+            ks = ftc_names.get(nn, [])
+            ms = mf_names.get(nn, [])
+            if len(ks) == 1:
+                r["_keys"], r["_match"], r["_name"] = ks, "이름", name
+            elif not ks and len(ms) == 1:
+                m = ms[0]
+                r["_keys"] = [m["공정위 연결키"]] if m["공정위 연결키"] else []
+                r["_mfid"], r["_match"], r["_name"] = m["마이프차 브랜드ID"], "이름", name
+            if r["_match"]:
+                n_name += 1
+                break
+        if not r["_match"]:
+            ks = hq_names.get(_hq(r["가맹본부(회사)"]), []) if len(_hq(r["가맹본부(회사)"])) >= 2 else []
+            if ks:
+                same = [k for k in ks if r["브랜드"] and same_name(r["브랜드"], ftc_map_all.get(k, {}).get("_브랜드", ""))]
+                if len(ks) == 1 or len(same) == 1:
+                    r["_keys"] = same or ks
+                    r["_hq_only"] = False
+                else:
+                    r["_keys"] = ks[:1]   # 본사 정보만 쓸 대표 브랜드
+                    r["_hq_only"] = True
+                r["_match"], r["_name"] = "본사", r["가맹본부(회사)"]
+    cnt = {k: sum(r["_match"] == k for r in sales) for k in ("번호", "이름", "본사")}
+    print(f"영업 시트 {len(sales):,}행: 브랜드관리번호로 연결 {cnt['번호']:,} / 번호가 없어 브랜드명으로 연결 {cnt['이름']:,} / "
+          f"본사명으로 연결 {cnt['본사']:,} / 공정위·마이프차에서 못 찾음 {sum(not r['_match'] for r in sales):,}")
+    return sales
+
+
+# ---------------------------------------------------------------------------
+# 담당자
+# ---------------------------------------------------------------------------
+
+def sales_rows(values):
+    """영업 시트(머리글 2~4행) 데이터 행 → [{칸: 값}] (브랜드나 본부가 적힌 행만, 시트 순서대로)."""
+    cols = {}
+    for row in values[:4]:
+        for i, v in enumerate(row):
+            k = re.sub(r"\s+", "", v)
+            if k and k not in cols:
+                cols[k] = i
+    want = {c: cols.get(re.sub(r"\s+", "", c)) for c in SALES_COLS}
+    out = []
+    for row in values[4:]:
+        rec = {c: (row[i].strip() if i is not None and i < len(row) else "") for c, i in want.items()}
+        if rec["브랜드"] or rec["가맹본부(회사)"]:
+            out.append(rec)
+    return out
+
+
+def contacts_by_key(sales):
+    """영업 시트 행의 담당자 칸 → 연결 key별 (번호·이름으로 연결된 행)."""
+    out = {}
+    for r in sales:
+        rec = {k: r.get(k, "") for k in CONTACT_LABELS}
+        if any(rec.values()):
+            for k in r["_keys"]:
+                out.setdefault(k, rec)
+    return out
+
+
+def tab_contacts(sh):
+    """지금 0-1 탭에 적힌 담당자 칸 (마이프차 브랜드ID별). 탭이 없으면 빈 값."""
+    import gspread
+    try:
+        values = sh.worksheet(MF_TAB).get_all_values()
+    except gspread.WorksheetNotFound:
+        return {}
+    if not values or "마이프차 브랜드ID" not in values[0]:
+        return {}
+    h = {v: i for i, v in enumerate(values[0])}
+    out = {}
+    for row in values[1:]:
+        rec = {k: row[h[k]].strip() for k in CONTACT_LABELS + [CONTACT_SRC] if k in h and h[k] < len(row)}
+        if any(rec.get(k) for k in CONTACT_LABELS):
+            out[row[h["마이프차 브랜드ID"]]] = rec
+    return out
+
+
+def found_contacts(path):
+    """find_contacts.py 결과 → 마이프차 브랜드ID별 담당자 칸 (영업 시트 plan_contacts와 같은 정리 규칙)."""
+    from sync_sheet import valid_name, valid_title, normalize_phone, empty
+    df = pd.read_csv(path, dtype=str, encoding="utf-8-sig").fillna("")
+    out = {}
+    for r in df.to_dict("records"):
+        mid = r.get("마이프차 브랜드ID", "").strip()
+        if not mid:
+            continue
+        officer = r.get("자동화_책임자", "").strip()
+        m = re.match(r"^(.*?)\s*(?:\((.*)\))?$", officer)
+        name, title = (m.group(1).strip(), (m.group(2) or "").strip()) if officer else ("", "")
+        if not valid_name(name):
+            name, title = "", ""
+        title = valid_title(title) or ""
+        phone = next((x for x in (normalize_phone(p) for p in r.get("자동화_전화", "").split(";")) if x), "")
+        pages = [u.strip() for u in r.get("자동화_이메일페이지", "").split(";") if u.strip().startswith("http")]
+        rec = {"담당자": name, "직책": title, "부서": r.get("자동화_부서", "").strip(), "담당자연락처": phone,
+               "이메일 확인 페이지": " | ".join(dict.fromkeys(pages[:2]))}
+        rec = {k: v for k, v in rec.items() if not empty(v) and "@" not in v}   # 이메일 주소는 절대 적지 않음
+        if rec:
+            out[mid] = rec
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 탭 만들기
+# ---------------------------------------------------------------------------
+
+def mf_table(mf, ftc_map, sales, old, found):
+    """0-1 탭: 마이프차 + (최신 공정위) 본사명·홈페이지·브랜드관리번호 + 담당자 칸."""
+    rows = []
+    for m in mf.to_dict("records"):
+        f = ftc_map.get(m["공정위 연결키"], {})
+        row = {k: m.get(k, "") for k in MF_COLS}
+        row.update({"가맹본부(회사)": f.get("가맹본부(회사)", ""), "홈페이지": f.get("홈페이지", ""),
+                    "브랜드관리번호": f.get("브랜드관리번호", "")})
+        for k in CONTACT_LABELS:
+            row[k] = ""
+        srcs = []
+        for label_src, rec in (("기존", old.get(m["마이프차 브랜드ID"], {})),
+                               ("영업 시트", sales.get(m["공정위 연결키"], {}) if m["공정위 연결키"] else {}),
+                               ("홈페이지 자동 탐색(확인 전)", found.get(m["마이프차 브랜드ID"], {}))):
+            filled = False
+            for k in CONTACT_LABELS:
+                v = str(rec.get(k, "") or "").strip()
+                if v and not row[k]:
+                    if k == "이메일 확인 페이지" and row["담당자이메일"]:
+                        continue   # 이메일을 이미 적었으면 확인 페이지는 필요 없음
+                    row[k] = v
+                    filled = True
+            if filled:
+                srcs.append((rec.get(CONTACT_SRC) or "") if label_src == "기존" else label_src)
+        row[CONTACT_SRC] = " + ".join(dict.fromkeys(s for s in srcs if s))
+        rows.append(row)
+    return pd.DataFrame(rows, columns=MF_COLS).fillna("")
+
+
+def merged_table(sales, mf, ftc_map, mf_tab):
+    """0-2 탭: 영업 시트 행(기준=기존) + 영업 시트에 없는 마이프차 브랜드(기준=마이프차)."""
+    import transform
+    mf_by_key = {k: r for k, r in zip(mf["공정위 연결키"], mf.to_dict("records")) if k}
+    contacts = {r["마이프차 브랜드ID"]: r for r in mf_tab.to_dict("records")}
+    today = dt.date.today().isoformat()
+    mf_by_id = {r["마이프차 브랜드ID"]: r for r in mf.to_dict("records")}
+    rows, used, used_ids = [], set(), set()
+    for r in sales:
+        keys = r["_keys"]
+        m = mf_by_id.get(r["_mfid"]) or next((mf_by_key[k] for k in keys if k in mf_by_key), None)
+        f = next((ftc_map[k] for k in keys if k in ftc_map), {})
+        used.update(keys)
+        if m and not r.get("_hq_only"):
+            used_ids.add(m["마이프차 브랜드ID"])
+        if r.get("_hq_only"):
+            used.difference_update(keys)   # 본사 정보만 빌린 대표 브랜드는 '마이프차' 행에서 빼지 않음
+        row = {c: r.get(c, "") for c in SALES_COLS}
+        notes = []
+        hq_only = r.get("_hq_only")
+        if r["_match"] == "이름":
+            notes.append(f"브랜드관리번호가 없어 이름('{r['_name']}')으로 연결")
+        elif r["_match"] == "본사":
+            notes.append("본사명으로 연결" + (" (본사 브랜드가 여러 개라 본사 정보만)" if hq_only else ""))
+        elif not r["_match"]:
+            notes.append("공정위(2022~2026년)·마이프차 자료에서 못 찾음")
+            if not row["브랜드"]:   # 브랜드를 가맹본부 칸에 적은 행 → 브랜드 칸으로, 본부는 공정위 값 (아래에서 채움)
+                row["브랜드"] = f.get("_브랜드") or (m or {}).get("브랜드", "") or r["_name"]
+                if _n(row["가맹본부(회사)"]) == _n(r["_name"]):
+                    row["가맹본부(회사)"] = ""
+        if hq_only:
+            m = None
+        filled = [c for c in (HQ_FIELDS if hq_only else FTC_FIELDS) if not row.get(c) and f.get(c)]
+        for c in filled:   # 영업 시트 빈 칸만 최신 공정위 값으로
+            row[c] = f[c]
+        if not row["브랜드"] and r["_match"] == "본사" and not hq_only and f.get("_브랜드"):
+            row["브랜드"] = f["_브랜드"]   # 본사만 적힌 행 + 그 본사 브랜드가 하나 → 브랜드명
+            filled.insert(0, "브랜드")
+        if not row["주소(대분류)"] and row["주소"]:
+            row["주소(대분류)"] = transform.address_to_region(row["주소"]) or ""
+        if filled:
+            notes.append(f"빈 칸을 공정위 {f.get('공정위 기준년도')}년 자료로 채움: {', '.join(filled)}")
+        if m and row["브랜드"] and not same_name(row["브랜드"], m["브랜드"]):
+            notes.append(f"마이프차 브랜드명 '{m['브랜드']}' (이름이 다름, 확인 필요)")
+        rows.append({"기준": "공통" if m else "기존", **row, **{k: (m or {}).get(k, "") for k in MF_INFO},
+                     CONTACT_SRC: "영업 시트" if any(r.get(k) for k in CONTACT_LABELS) else "",
+                     "공정위 기준년도": f.get("공정위 기준년도", "") if f and (filled or r["_match"] != "본사") else "",
+                     "비고": " / ".join(notes), "갱신일": today})
+    for m in mf.to_dict("records"):
+        if m["마이프차 브랜드ID"] in used_ids or (m["공정위 연결키"] and m["공정위 연결키"] in used):
+            continue   # 영업 시트에 이미 있는 브랜드
+        f = ftc_map.get(m["공정위 연결키"], {})
+        c = contacts.get(m["마이프차 브랜드ID"], {})
+        note = ""
+        if f and not same_name(m["브랜드"], f.get("_브랜드", "")):
+            note = f"공정위 브랜드명 '{f['_브랜드']}' (번호는 같고 이름이 다름, 확인 필요)"
+        rows.append({
+            "기준": "마이프차", "브랜드": m["브랜드"], **{k: f.get(k, "") for k in FTC_FIELDS},
+            # 업종은 한 칸으로: 공정위 업종(대분류 > 중분류), 공정위 자료가 없으면 마이프차 업종
+            "업종": f.get("업종") or m.get("업종(마이프차)", ""),
+            "주소(대분류)": transform.address_to_region(f.get("주소")) or "" if f.get("주소") else "",
+            # 공정위 매장수가 없으면(공정위 자료 없음) 마이프차 값
+            "매장수 (개)": f.get("매장수 (개)") or m.get("표시매장수(마이프차)", ""),
+            "가맹점수": f.get("가맹점수") or m.get("가맹점수(마이프차)", ""),
+            "직영점수": f.get("직영점수") or m.get("직영점수(마이프차)", ""),
+            **{k: m.get(k, "") for k in MF_INFO},
+            **{k: c.get(k, "") for k in CONTACT_LABELS + [CONTACT_SRC]},
+            "공정위 기준년도": f.get("공정위 기준년도", ""), "비고": note, "갱신일": today,
+        })
+    df = pd.DataFrame(rows, columns=MERGED_COLS).fillna("")
+    for c in MF_INFO:   # 마이프차 정보가 없으면 '-'
+        df[c] = df[c].map(lambda v: v if str(v).strip() else NO_VALUE)
+    return df
+
+
+def contact_targets(mf_tab, lo, hi):
+    """담당자 칸이 모두 비었고 홈페이지가 있으며 표시매장수가 lo~hi인 브랜드 → find_contacts.py 입력."""
+    from sync_sheet import blank
+    n = pd.to_numeric(mf_tab["표시매장수(마이프차)"], errors="coerce")
+    empty_c = mf_tab[CONTACT_LABELS].apply(lambda r: all(not str(x).strip() for x in r), axis=1)
+    has_home = mf_tab["홈페이지"].map(lambda h: not blank(h))
+    t = mf_tab[empty_c & has_home & n.between(lo, hi)]
+    return t[["홈페이지", "가맹본부(회사)", "브랜드", "마이프차 브랜드ID"]]
+
+
+def write_tab(sh, title, df, index):
+    """탭을 통째로 새 내용으로 (없으면 만듦). index = 탭 위치(0부터). 첫 행 머리글 고정·굵게."""
+    import gspread
+    rows, cols = len(df) + 1, len(df.columns)
+    try:
+        ws = sh.worksheet(title)
+        ws.clear()
+        ws.resize(rows=max(rows, 2), cols=cols)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(title=title, rows=max(rows, 2), cols=cols)
+    values = [list(df.columns)] + df.astype(str).values.tolist()
+    for i in range(0, len(values), 5000):
+        ws.update(values[i:i + 5000], f"A{i + 1}", value_input_option="RAW")
+        print(f"    {title}: {min(i + 5000, len(values)) - 1:,}/{len(df):,}행", flush=True)
+    sh.batch_update({"requests": [
+        {"updateSheetProperties": {"properties": {"sheetId": ws.id, "index": index, "gridProperties": {"frozenRowCount": 1}},
+                                   "fields": "index,gridProperties.frozenRowCount"}},
+        {"repeatCell": {"range": {"sheetId": ws.id, "startRowIndex": 0, "endRowIndex": 1},
+                        "cell": {"userEnteredFormat": {"textFormat": {"bold": True},
+                                                       "backgroundColor": {"red": 0.87, "green": 0.91, "blue": 1}}},
+                        "fields": "userEnteredFormat(textFormat,backgroundColor)"}},
+    ]})
+
+
+def main():
+    from dotenv import load_dotenv
+    load_dotenv()
+    ap = argparse.ArgumentParser(description="0-1 마이프차 탭 + 0-2 공정위+마이프차 탭")
+    ap.add_argument("--url", default=getattr(config, "GSHEET_SALES_URL", ""), help="영업 구글 시트 URL (gid = 영업 시트 0. 탭)")
+    ap.add_argument("--leads", help="공정위 수집 결과 csv (기본: output/latest.csv 또는 가장 최근 leads_*.csv)")
+    ap.add_argument("--mf", help="마이프차 수집 결과 csv (기본: output/myfranchise_latest.csv)")
+    ap.add_argument("--no-sheet", action="store_true", help="구글 시트를 열지 않음 (담당자 정보 없이 미리보기)")
+    ap.add_argument("--contacts", help="find_contacts.py 결과 csv (마이프차 대상으로 돌린 것, 예: output/mf_summary.csv)")
+    ap.add_argument("--export-contact-targets", metavar="CSV", help="담당자 탐색 대상(담당자 칸이 빈 브랜드)을 CSV로 내보내고 끝냄")
+    ap.add_argument("--stores", default=f"{STORE_RANGE[0]}-{STORE_RANGE[1]}",
+                    help="담당자 탐색 대상 표시매장수 범위 (기본 20-100, 전체는 0-999999)")
+    ap.add_argument("--prev-years", type=int, default=3, help="공정위 자료를 거슬러 찾을 이전 연도 수 (기본 3)")
+    ap.add_argument("--no-newer", action="store_true", help="올해+1년(진행 중인 연도) 공정위 자료는 보지 않음")
+    ap.add_argument("--apply", action="store_true", help="구글 시트에 두 탭을 실제로 씀")
+    args = ap.parse_args()
+
+    ftc, fp = load_ftc(args.leads)
+    mf, mp = load_mf(args.mf)
+    print(f"마이프차 브랜드 {len(mf):,}개 ({mp}) / 공정위 수집 결과 {len(ftc):,}개 ({fp})")
+    print("공정위 자료 (최신 연도부터)")
+    years = ftc_years(ftc, args.prev_years, newer=not args.no_newer)
+    ftc_names, mf_names, hq_names = name_index(years, mf)
+    ftc_map_all = ftc_latest({k for _, m in years for k in m}, years)
+
+    sh = ws = contacts = None
+    old, sales = {}, []
+    if not args.no_sheet:
+        from sync_sheet import open_gsheet
+        sh, ws = open_gsheet(args.url)
+        if ws.title in (MF_TAB, MERGED_TAB):
+            raise SystemExit(f"--url의 gid가 '{ws.title}' 탭입니다. 영업 시트(0. 탭)를 연 상태의 URL을 넣어 주세요.")
+        values = ws.get_all_values()
+        sales = resolve_sales(sales_rows(values), ftc_names, mf_names, hq_names, ftc_map_all)
+        contacts = contacts_by_key(sales)
+        old = tab_contacts(sh)
+        print(f"영업 시트 '{ws.title}'에서 담당자 정보가 있는 브랜드 {len(contacts):,}개 / 0-1 탭 기존 담당자 {len(old):,}개")
+    keys = (set(mf["공정위 연결키"]) | {k for r in sales for k in r["_keys"]}) - {""}
+    ftc_map = {k: ftc_map_all[k] for k in keys if k in ftc_map_all}
+    print(f"마이프차 브랜드 중 공정위 자료와 연결 {sum(1 for k in mf['공정위 연결키'] if k in ftc_map):,}/{len(mf):,}개")
+    found = found_contacts(args.contacts) if args.contacts else {}
+    if args.contacts:
+        print(f"홈페이지 탐색 결과에서 담당자 정보를 찾은 브랜드 {len(found):,}개 ({args.contacts})")
+    mf_tab = mf_table(mf, ftc_map, contacts or {}, old, found)
+    filled = mf_tab[CONTACT_LABELS].apply(lambda r: any(str(x).strip() for x in r), axis=1).sum()
+    print(f"담당자 칸이 하나라도 있는 브랜드 {filled:,}/{len(mf_tab):,}개")
+
+    if args.export_contact_targets:
+        lo, hi = (int(x) for x in args.stores.split("-"))
+        t = contact_targets(mf_tab, lo, hi)
+        t.to_csv(args.export_contact_targets, index=False, encoding="utf-8-sig")
+        print(f"담당자 탐색 대상 {len(t):,}개 (담당자 칸 비었고 홈페이지 있고 표시매장수 {lo}~{hi}) → {args.export_contact_targets}")
+        return
+
+    merged = merged_table(sales, mf, ftc_map, mf_tab)
+    base = merged[merged["기준"].isin(["공통", "기존"])]
+    new = merged[merged["기준"] == "마이프차"]
+    years = new["공정위 기준년도"].replace("", "없음").value_counts().sort_index(ascending=False)
+    cnt = merged["기준"].value_counts()
+    print(f"0-2 탭: 공통 {cnt.get('공통', 0):,} / 기존 {cnt.get('기존', 0):,} / 마이프차 {cnt.get('마이프차', 0):,} = {len(merged):,}행")
+    print("  마이프차 행 공정위 기준년도: " + " / ".join(f"{k} {v:,}" for k, v in years.items())
+          + f" · 이름 확인 필요 {merged['비고'].str.contains('확인 필요').sum():,}개")
+
+    os.makedirs(config.OUTPUT_DIR, exist_ok=True)
+    prev = os.path.join(config.OUTPUT_DIR, "통합_미리보기.xlsx")
+    with pd.ExcelWriter(prev) as w:
+        mf_tab.to_excel(w, sheet_name="0-1 마이프차", index=False)
+        merged.to_excel(w, sheet_name="0-2 공정위+마이프차", index=False)
+    print(f"미리보기 → {prev}")
+
+    if not args.apply:
+        print("시트는 바꾸지 않았습니다. 확인 후 --apply 로 반영하세요.")
+        return
+    if sh is None:
+        raise SystemExit("--apply 는 --no-sheet 와 같이 쓸 수 없습니다.")
+    print(f"구글 시트에 쓰는 중: '{MF_TAB}', '{MERGED_TAB}' (영업 시트 0. 탭은 그대로)")
+    write_tab(sh, MF_TAB, mf_tab, ws.index + 1)   # 영업 시트(0.) 바로 오른쪽에 0-1, 0-2 순서로
+    write_tab(sh, MERGED_TAB, merged, ws.index + 2)
+    print("완료")
+
+
+if __name__ == "__main__":
+    main()
