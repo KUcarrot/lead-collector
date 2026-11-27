@@ -18,6 +18,7 @@
     · 연결 기준: 공정위 브랜드관리번호(BRD_20210000552) ↔ 마이프차 사이트등록번호(20210552) — 연도와 일련번호가 같음
     · 번호는 같은데 브랜드명이 많이 다르면 '비고' 칸에 다른 쪽 브랜드명을 적음 (사람이 확인)
     · 공정위 자료가 어느 해에도 없으면 공정위 칸은 비고 매장수만 마이프차 값
+    · 영업 시트 행 중 공정위(최근 5년)·마이프차 어디에도 없는 행은 실제 브랜드인지 확인할 수 없어 가져오지 않는다
 
 담당자 칸 (두 탭 공통): 칸마다 빈 칸만 이 순서로 채운다
     ① 0-1 탭에 이미 적혀 있던 값 (지난 갱신 결과·사람이 고친 값 유지)
@@ -121,6 +122,12 @@ def _s(v):
     return "" if v is None else str(v)
 
 
+def _int(v):
+    """'34.0' → '34' (수집 결과 csv의 매장수가 소수로 읽히는 것 정리)."""
+    v = _s(v).strip()
+    return v[:-2] if re.fullmatch(r"\d+\.0", v) else v
+
+
 # ---------------------------------------------------------------------------
 # 공정위: 브랜드마다 가장 최신 연도 자료
 # ---------------------------------------------------------------------------
@@ -161,7 +168,8 @@ def ftc_year_all(year):
 def ftc_years(ftc, years_before=3, newer=True):
     """공정위 자료를 최신 연도부터: [(연도, {key: 공정위 칸})]. 올해는 영업 시트용 수집 결과(leads) 그대로."""
     base = int(pd.to_numeric(ftc["기준년도"], errors="coerce").max())
-    base_map = {r["_key"]: {**{f: r.get(f, "") for f in FTC_FIELDS}, "_브랜드": r.get("브랜드", ""),
+    base_map = {r["_key"]: {**{f: (_int(r.get(f, "")) if f in ("매장수 (개)", "가맹점수", "직영점수") else r.get(f, ""))
+                               for f in FTC_FIELDS}, "_브랜드": r.get("브랜드", ""),
                             "공정위 기준년도": r.get("기준년도", "") or str(base)}
                 for r in ftc.to_dict("records") if r["_key"]}
     out = []
@@ -192,6 +200,13 @@ def ftc_latest(keys, years):
 
 def _hq(x):
     return _n(re.sub(r"\(주\)|㈜|주식회사|\(유\)|유한회사", "", str(x or "")))
+
+
+def _variants(x):
+    """'SPC(파리크라상)' → ['SPC(파리크라상)', 'SPC', '파리크라상'] (괄호 안팎을 따로도 비교)."""
+    x = str(x or "").strip()
+    out = [x] + [p.strip() for p in re.split(r"[()（）]", x) if p.strip()]
+    return list(dict.fromkeys(out))
 
 
 HQ_FIELDS = ["가맹본부(회사)", "사업자번호", "홈페이지", "주소"]   # 본사 단위 정보 (브랜드가 여러 개인 본사도 같음)
@@ -229,7 +244,7 @@ def resolve_sales(sales, ftc_names, mf_names, hq_names, ftc_map_all):
         r["_mfid"], r["_match"], r["_name"] = "", "번호" if r["_keys"] else "", ""
         if r["_keys"]:
             continue
-        for name in (r["브랜드"], r["가맹본부(회사)"]):
+        for name in [v for x in (r["브랜드"], r["가맹본부(회사)"]) for v in _variants(x)]:
             nn = _n(name)
             if len(nn) < 2:
                 continue
@@ -245,7 +260,7 @@ def resolve_sales(sales, ftc_names, mf_names, hq_names, ftc_map_all):
                 n_name += 1
                 break
         if not r["_match"]:
-            ks = hq_names.get(_hq(r["가맹본부(회사)"]), []) if len(_hq(r["가맹본부(회사)"])) >= 2 else []
+            ks = next((hq_names[_hq(v)] for v in _variants(r["가맹본부(회사)"]) if len(_hq(v)) >= 2 and _hq(v) in hq_names), [])
             if ks:
                 same = [k for k in ks if r["브랜드"] and same_name(r["브랜드"], ftc_map_all.get(k, {}).get("_브랜드", ""))]
                 if len(ks) == 1 or len(same) == 1:
@@ -275,11 +290,34 @@ def sales_rows(values):
                 cols[k] = i
     want = {c: cols.get(re.sub(r"\s+", "", c)) for c in SALES_COLS}
     out = []
-    for row in values[4:]:
+    for n, row in enumerate(values[4:], 5):
         rec = {c: (row[i].strip() if i is not None and i < len(row) else "") for c, i in want.items()}
         if rec["브랜드"] or rec["가맹본부(회사)"]:
+            si = cols.get("영업단계")
+            rec["_stage"] = row[si].strip() if si is not None and si < len(row) else ""
+            rec["_row"], rec["_cols"] = n, want   # 시트 행 번호(1부터)·칸 위치(0부터) — 0. 탭에 되쓰기용
             out.append(rec)
     return out
+
+
+SHEET_FILL = ["가맹본부(회사)", "사업자번호", "브랜드", "브랜드관리번호", "홈페이지", "주소", "주소(대분류)", "업종",
+              "매장수 (개)", "가맹점수", "직영점수"]   # 0. 탭에 되쓰는 칸 (담당자 칸은 sync_sheet.py가 관리)
+
+
+def sales_sheet_changes(sales, merged_rows):
+    """0-2 탭에서 채운 값 중 0. 탭에 아직 없는 것 → [(행, 열, 값)] (빈 칸만. 브랜드를 본부 칸에 적은 행은 본부 칸도)."""
+    changes = []
+    for r, row in merged_rows:
+        for c in SHEET_FILL:
+            ci = r["_cols"].get(c)
+            new = str(row.get(c, "") or "")
+            if ci is None or not new or new == r.get(c, ""):
+                continue
+            if r.get(c) and not (c == "가맹본부(회사)" and not r["브랜드"] and row.get("브랜드")
+                                 and same_name(r[c], row["브랜드"])):
+                continue   # 사람이 적어 둔 값은 그대로 (브랜드를 본부 칸에 잘못 적은 경우만 예외)
+            changes.append((r["_row"], ci + 1, new, c))
+    return changes
 
 
 def contacts_by_key(sales):
@@ -377,7 +415,10 @@ def merged_table(sales, mf, ftc_map, mf_tab):
     today = dt.date.today().isoformat()
     mf_by_id = {r["마이프차 브랜드ID"]: r for r in mf.to_dict("records")}
     rows, used, used_ids = [], set(), set()
+    merged_table.sales_pairs = []   # (영업 시트 행, 0-2에 쓴 값) — 0. 탭 되쓰기용
     for r in sales:
+        if not r["_match"]:
+            continue   # 공정위(최근 5년)·마이프차 어디에도 없는 행은 실제 브랜드인지 확인할 수 없어 가져오지 않음
         keys = r["_keys"]
         m = mf_by_id.get(r["_mfid"]) or next((mf_by_key[k] for k in keys if k in mf_by_key), None)
         f = next((ftc_map[k] for k in keys if k in ftc_map), {})
@@ -391,21 +432,24 @@ def merged_table(sales, mf, ftc_map, mf_tab):
         hq_only = r.get("_hq_only")
         if r["_match"] == "이름":
             notes.append(f"브랜드관리번호가 없어 이름('{r['_name']}')으로 연결")
-        elif r["_match"] == "본사":
-            notes.append("본사명으로 연결" + (" (본사 브랜드가 여러 개라 본사 정보만)" if hq_only else ""))
-        elif not r["_match"]:
-            notes.append("공정위(2022~2026년)·마이프차 자료에서 못 찾음")
             if not row["브랜드"]:   # 브랜드를 가맹본부 칸에 적은 행 → 브랜드 칸으로, 본부는 공정위 값 (아래에서 채움)
                 row["브랜드"] = f.get("_브랜드") or (m or {}).get("브랜드", "") or r["_name"]
                 if _n(row["가맹본부(회사)"]) == _n(r["_name"]):
                     row["가맹본부(회사)"] = ""
+        elif r["_match"] == "본사":
+            notes.append("본사명으로 연결" + (" (본사 브랜드가 여러 개라 본사 정보만)" if hq_only else ""))
         if hq_only:
             m = None
+        if not row["브랜드"] and not hq_only and (f.get("_브랜드") or m):
+            # 브랜드 칸이 비고 가맹본부 칸에 브랜드명이 적힌 행 → 브랜드 칸으로, 본부는 공정위 값
+            brand = f.get("_브랜드") or m["브랜드"]
+            if _n(row["가맹본부(회사)"]) in (_n(brand), _n(r.get("_name"))) or same_name(row["가맹본부(회사)"], brand):
+                row["가맹본부(회사)"] = ""
+            row["브랜드"] = brand
         filled = [c for c in (HQ_FIELDS if hq_only else FTC_FIELDS) if not row.get(c) and f.get(c)]
         for c in filled:   # 영업 시트 빈 칸만 최신 공정위 값으로
             row[c] = f[c]
-        if not row["브랜드"] and r["_match"] == "본사" and not hq_only and f.get("_브랜드"):
-            row["브랜드"] = f["_브랜드"]   # 본사만 적힌 행 + 그 본사 브랜드가 하나 → 브랜드명
+        if row["브랜드"] != r["브랜드"]:
             filled.insert(0, "브랜드")
         if not row["주소(대분류)"] and row["주소"]:
             row["주소(대분류)"] = transform.address_to_region(row["주소"]) or ""
@@ -413,6 +457,7 @@ def merged_table(sales, mf, ftc_map, mf_tab):
             notes.append(f"빈 칸을 공정위 {f.get('공정위 기준년도')}년 자료로 채움: {', '.join(filled)}")
         if m and row["브랜드"] and not same_name(row["브랜드"], m["브랜드"]):
             notes.append(f"마이프차 브랜드명 '{m['브랜드']}' (이름이 다름, 확인 필요)")
+        merged_table.sales_pairs.append((r, row))
         rows.append({"기준": "공통" if m else "기존", **row, **{k: (m or {}).get(k, "") for k in MF_INFO},
                      CONTACT_SRC: "영업 시트" if any(r.get(k) for k in CONTACT_LABELS) else "",
                      "공정위 기준년도": f.get("공정위 기준년도", "") if f and (filled or r["_match"] != "본사") else "",
@@ -493,6 +538,11 @@ def main():
     ap.add_argument("--prev-years", type=int, default=3, help="공정위 자료를 거슬러 찾을 이전 연도 수 (기본 3)")
     ap.add_argument("--no-newer", action="store_true", help="올해+1년(진행 중인 연도) 공정위 자료는 보지 않음")
     ap.add_argument("--apply", action="store_true", help="구글 시트에 두 탭을 실제로 씀")
+    ap.add_argument("--fill-sales", action="store_true",
+                    help="0-2에서 채운 공정위 값을 0. 영업 시트의 빈 칸에도 씀 (--apply 와 함께, 쓰기 전 백업 탭)")
+    ap.add_argument("--prune-sales", action="store_true",
+                    help="0. 영업 시트에서 공정위(최근 5년)·마이프차 어디에도 없고 영업 진행 전(영업단계 빈칸·리드확보)인 행을 삭제 "
+                         "(--apply 와 함께, 쓰기 전 백업 탭). 컨택·협의 등 진행 중인 행은 남김")
     args = ap.parse_args()
 
     ftc, fp = load_ftc(args.leads)
@@ -533,6 +583,18 @@ def main():
         return
 
     merged = merged_table(sales, mf, ftc_map, mf_tab)
+    changes = sales_sheet_changes(sales, merged_table.sales_pairs) if sales else []
+    # 삭제 대상: 공정위·마이프차에 없고 영업이 진행 중이지 않은 행 (영업단계가 비었거나 '리드확보')
+    prune = [r for r in sales if not r["_match"] and r.get("_stage", "") in ("", "리드확보")]
+    keep_active = sum(1 for r in sales if not r["_match"]) - len(prune)
+    if sales:
+        from collections import Counter
+        by = Counter(c for *_, c in changes)
+        print(f"0. 영업 시트에 채울 빈 칸 {len(changes):,}개 ({len({x[0] for x in changes}):,}행): "
+              + ", ".join(f"{k} {v}" for k, v in by.most_common()))
+        print(f"0. 영업 시트에서 공정위·마이프차 어디에도 없는 행 중 영업 진행 전 {len(prune):,}개"
+              + (" → --prune-sales 로 삭제" if not args.prune_sales else " → 삭제 예정")
+              + (f" (영업 진행 중 {keep_active:,}개는 남김)" if keep_active else ""))
     base = merged[merged["기준"].isin(["공통", "기존"])]
     new = merged[merged["기준"] == "마이프차"]
     years = new["공정위 기준년도"].replace("", "없음").value_counts().sort_index(ascending=False)
@@ -556,7 +618,46 @@ def main():
     print(f"구글 시트에 쓰는 중: '{MF_TAB}', '{MERGED_TAB}' (영업 시트 0. 탭은 그대로)")
     write_tab(sh, MF_TAB, mf_tab, ws.index + 1)   # 영업 시트(0.) 바로 오른쪽에 0-1, 0-2 순서로
     write_tab(sh, MERGED_TAB, merged, ws.index + 2)
+    if args.fill_sales or args.prune_sales:
+        update_sales_sheet(sh, ws, changes if args.fill_sales else [], prune if args.prune_sales else [])
     print("완료")
+
+
+def update_sales_sheet(sh, ws, changes, prune):
+    """0. 영업 시트: 빈 칸 채우기 + 확인 안 되는 행 삭제. 바꾸기 전에 탭 전체를 숨김 백업."""
+    from gspread.utils import rowcol_to_a1
+    if not changes and not prune:
+        print("0. 영업 시트: 바꿀 것 없음")
+        return
+    stamp = dt.datetime.now().strftime("%m%d_%H%M")
+    bk = sh.duplicate_sheet(ws.id, new_sheet_name=f"{ws.title[:45]}_마이프차반영전_{stamp}")
+    sh.batch_update({"requests": [{"updateSheetProperties": {"properties": {"sheetId": bk.id, "hidden": True}, "fields": "hidden"}}]})
+    print(f"  0. 영업 시트 백업 탭(숨김): {bk.title}")
+    if changes:
+        data = [{"range": rowcol_to_a1(r, c), "values": [[v]]} for r, c, v, _ in changes]
+        for i in range(0, len(data), 5000):
+            ws.batch_update(data[i:i + 5000], value_input_option="RAW")
+        print(f"  0. 영업 시트 빈 칸 {len(changes):,}개 채움")
+    if prune:   # 아래 행부터 지워야 위 행 번호가 안 바뀜 (채우기 다음에 지움)
+        sh.batch_update({"requests": [{"deleteDimension": {"range": {"sheetId": ws.id, "dimension": "ROWS",
+                                                                     "startIndex": r["_row"] - 1, "endIndex": r["_row"]}}}
+                                      for r in sorted(prune, key=lambda x: -x["_row"])]})
+        # 지운 뒤 '번호' 칸을 1부터 다시 매김 (가맹본부·브랜드 등 내용이 있는 줄만)
+        cur = ws.get_all_values()
+        ni = prune[0]["_cols"].get("번호") if prune and "번호" in prune[0]["_cols"] else None
+        if ni is None:
+            hdr = {re.sub(r"\s+", "", x): i for row in cur[:4] for i, x in enumerate(row) if x.strip()}
+            ni = hdr.get("번호")
+        if ni is not None:
+            nums, k = [], 0
+            for n, row in enumerate(cur[4:], 5):
+                if any(x.strip() for x in row[2:6]):
+                    k += 1
+                    nums.append({"range": rowcol_to_a1(n, ni + 1), "values": [[k]]})
+            ws.batch_update(nums, value_input_option="USER_ENTERED")
+            print(f"  0. 영업 시트 번호 다시 매김: 1 ~ {k:,}")
+        print(f"  0. 영업 시트에서 {len(prune):,}행 삭제: " + ", ".join(r["가맹본부(회사)"] or r["브랜드"] for r in prune[:15])
+              + (" …" if len(prune) > 15 else ""))
 
 
 if __name__ == "__main__":

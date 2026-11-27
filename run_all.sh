@@ -57,12 +57,12 @@ if [ "$MYFRANCHISE" = 1 ]; then
       $PY find_contacts.py output/mf_contact_targets.csv --no-email --workers "${WORKERS:-8}"
       mv output/summary.csv output/mf_summary.csv
       [ -f output/summary_ftc.csv ] && mv output/summary_ftc.csv output/summary.csv
-      $PY sync_myfranchise.py --contacts output/mf_summary.csv --apply
+      $PY sync_myfranchise.py --contacts output/mf_summary.csv --apply --fill-sales
     else
-      $PY sync_myfranchise.py --apply
+      $PY sync_myfranchise.py --apply --fill-sales
     fi
   else
-    $PY sync_myfranchise.py --apply
+    $PY sync_myfranchise.py --apply --fill-sales
   fi
 fi
 
