@@ -34,7 +34,8 @@ if [ "$MYFRANCHISE" = 1 ]; then
 fi
 
 step "3/6 영업 시트 정리: 빈칸 채움·값 수정·이름 통일·중복 표시·신규 브랜드"
-$PY sync_sheet.py --apply ${SYNC_OPTS[@]+"${SYNC_OPTS[@]}"}
+# 주소는 빈 칸만 공정위로 채움: 바뀐 주소는 6단계에서 홈페이지 하단 주소(사업자번호 일치)로 확인해 고친다
+$PY sync_sheet.py --apply --addr-fill-only ${SYNC_OPTS[@]+"${SYNC_OPTS[@]}"}
 
 if [ "$CONTACTS" = 1 ]; then
   step "4/6 담당자 탐색 (담당자 칸이 빈 행, 이메일 주소는 저장하지 않음)"
@@ -51,18 +52,18 @@ if [ "$MYFRANCHISE" = 1 ]; then
   step "6/6 마이프차·통합 탭 갱신 (공정위 탭은 그대로)"
   if [ "$CONTACTS" = 1 ]; then
     # 0-1 탭 담당자 칸: 영업 시트 값으로 못 채운 브랜드(표시매장수 20~100)만 홈페이지 탐색
-    $PY sync_myfranchise.py --export-contact-targets output/mf_contact_targets.csv
+    $PY sync_myfranchise.py --export-contact-targets output/mf_contact_targets.csv --homepage-check
     if [ "$(wc -l < output/mf_contact_targets.csv)" -gt 1 ]; then
       [ -f output/summary.csv ] && cp output/summary.csv output/summary_ftc.csv   # 공정위 탐색 결과 보존
       $PY find_contacts.py output/mf_contact_targets.csv --no-email --workers "${WORKERS:-8}"
       mv output/summary.csv output/mf_summary.csv
       [ -f output/summary_ftc.csv ] && mv output/summary_ftc.csv output/summary.csv
-      $PY sync_myfranchise.py --contacts output/mf_summary.csv --apply --fill-sales
+      $PY sync_myfranchise.py --contacts output/mf_summary.csv --apply --fill-sales --homepage-check
     else
-      $PY sync_myfranchise.py --apply --fill-sales
+      $PY sync_myfranchise.py --apply --fill-sales --homepage-check
     fi
   else
-    $PY sync_myfranchise.py --apply --fill-sales
+    $PY sync_myfranchise.py --apply --fill-sales --homepage-check
   fi
 fi
 

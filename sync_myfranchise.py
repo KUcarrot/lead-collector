@@ -301,7 +301,7 @@ def sales_rows(values):
     return out
 
 
-SHEET_FILL = ["가맹본부(회사)", "사업자번호", "브랜드", "브랜드관리번호", "홈페이지", "주소", "주소(대분류)", "업종",
+SHEET_FILL = ["가맹본부(회사)", "사업자번호", "브랜드", "브랜드관리번호", "홈페이지", "주소", "변경이전주소", "주소(대분류)", "업종",
               "매장수 (개)", "가맹점수", "직영점수"]   # 0. 탭에 되쓰는 칸 (담당자 칸은 sync_sheet.py가 관리)
 
 
@@ -314,11 +314,48 @@ def sales_sheet_changes(sales, merged_rows):
             new = str(row.get(c, "") or "")
             if ci is None or not new or new == r.get(c, ""):
                 continue
-            if r.get(c) and not (c == "가맹본부(회사)" and not r["브랜드"] and row.get("브랜드")
-                                 and same_name(r[c], row["브랜드"])):
-                continue   # 사람이 적어 둔 값은 그대로 (브랜드를 본부 칸에 잘못 적은 경우만 예외)
+            override = (c == "가맹본부(회사)" and not r["브랜드"] and row.get("브랜드") and same_name(r[c], row["브랜드"])) \
+                or (c in ("주소", "변경이전주소", "주소(대분류)") and row.get("_addr_changed")) \
+                or (c == "홈페이지" and row.get("_hp_set"))
+            if r.get(c) and not override:
+                continue   # 사람이 적어 둔 값은 그대로 (본부 칸의 브랜드명·홈페이지 하단 주소 변경·'홈페이지 미확보'만 예외)
             changes.append((r["_row"], ci + 1, new, c))
     return changes
+
+
+def apply_homepage_check(ftc_map, sales, workers=16):
+    """홈페이지 확보·검증 + 하단 주소 확인 결과를 공정위 칸(ftc_map)에 반영 (homepage_check.py).
+    검증됨(하단 사업자번호 = 공정위 사업자번호)일 때만 홈페이지를 채우고, 하단 주소가 다르면 주소를 바꾼다."""
+    import homepage_check as H
+    from sync_sheet import blank
+    sales_home = {}
+    for r in sales:
+        if not blank(r.get("홈페이지")):
+            for k in r["_keys"]:
+                sales_home.setdefault(k, r["홈페이지"])
+    items = []
+    for k, f in ftc_map.items():
+        if not f.get("사업자번호"):
+            continue   # 사업자번호가 없으면 검증할 수 없음
+        items.append({"key": k, "brand": f.get("_브랜드", ""), "hq": f.get("가맹본부(회사)", ""), "brno": f["사업자번호"],
+                      "homepage": f.get("홈페이지") or sales_home.get(k, ""), "address": f.get("주소", "")})
+    res = H.run(items, workers=workers)
+    n_home = n_addr = n_cand = 0
+    for k, r in res.items():
+        f = ftc_map[k] = dict(ftc_map[k])
+        if r["status"] == H.VERIFIED:
+            f["_hp_verified"] = True
+            if not f.get("홈페이지"):
+                f["홈페이지"], f["_hp_new"] = r["homepage"], True
+                n_home += 1
+            if r.get("address_changed"):
+                f["_prev_addr"], f["주소"], f["_addr_src"] = f.get("주소", ""), r["footer_address"], "홈페이지"
+                n_addr += 1
+        elif r.get("homepage") and r.get("searched"):
+            f["_hp_candidate"] = r["homepage"]
+            n_cand += 1
+    print(f"홈페이지: 새로 확보(검증됨) {n_home:,} / 후보(확인필요) {n_cand:,} · 주소: 홈페이지 하단 주소로 변경 {n_addr:,}")
+    return ftc_map
 
 
 def sales_strikes(sh, ws):
@@ -478,6 +515,14 @@ def merged_table(sales, mf, ftc_map, mf_tab):
             row[c] = f[c]
         if row["브랜드"] != r["브랜드"]:
             filled.insert(0, "브랜드")
+        from sync_sheet import blank as _blank, addr_key as _ak
+        if f.get("_hp_verified") and f.get("홈페이지") and _blank(row.get("홈페이지")) and row.get("홈페이지") != f["홈페이지"]:
+            row["홈페이지"], row["_hp_set"] = f["홈페이지"], True   # '홈페이지 미확보'였던 칸도
+            notes.append("홈페이지 확보(하단 사업자번호 일치)")
+        if f.get("_addr_src") and not hq_only and row.get("주소") and _ak(row["주소"]) != _ak(f["주소"]):
+            row["변경이전주소"], row["주소"], row["_addr_changed"] = row["주소"], f["주소"], True
+            row["주소(대분류)"] = transform.address_to_region(row["주소"]) or row.get("주소(대분류)", "")
+            notes.append("주소를 홈페이지 하단 주소로 변경 (이전 주소는 변경이전주소)")
         if not row["주소(대분류)"] and row["주소"]:
             row["주소(대분류)"] = transform.address_to_region(row["주소"]) or ""
         if filled:
@@ -500,6 +545,7 @@ def merged_table(sales, mf, ftc_map, mf_tab):
             note = f"공정위 브랜드명 '{f['_브랜드']}' (번호는 같고 이름이 다름, 확인 필요)"
         rows.append({
             "기준": "마이프차", "브랜드": m["브랜드"], **{k: f.get(k, "") for k in FTC_FIELDS},
+            "변경이전주소": f.get("_prev_addr", ""),
             # 업종은 한 칸으로: 공정위 업종(대분류 > 중분류), 공정위 자료가 없으면 마이프차 업종
             "업종": f.get("업종") or m.get("업종(마이프차)", ""),
             "주소(대분류)": transform.address_to_region(f.get("주소")) or "" if f.get("주소") else "",
@@ -509,7 +555,10 @@ def merged_table(sales, mf, ftc_map, mf_tab):
             "직영점수": f.get("직영점수") or m.get("직영점수(마이프차)", ""),
             **{k: m.get(k, "") for k in MF_INFO},
             **{k: c.get(k, "") for k in CONTACT_LABELS + [CONTACT_SRC]},
-            "공정위 기준년도": f.get("공정위 기준년도", ""), "비고": note, "갱신일": today,
+            "공정위 기준년도": f.get("공정위 기준년도", ""), "갱신일": today,
+            "비고": " / ".join(x for x in (note,
+                                           "주소를 홈페이지 하단 주소로 변경 (공정위 주소는 변경이전주소)" if f.get("_addr_src") else "",
+                                           "홈페이지 확보(하단 사업자번호 일치)" if f.get("_hp_new") else "") if x),
             "_strike": c.get("_strike", ""),
         })
     df = pd.DataFrame(rows, columns=MERGED_COLS).fillna("")
@@ -586,6 +635,9 @@ def main():
     ap.add_argument("--prev-years", type=int, default=3, help="공정위 자료를 거슬러 찾을 이전 연도 수 (기본 3)")
     ap.add_argument("--no-newer", action="store_true", help="올해+1년(진행 중인 연도) 공정위 자료는 보지 않음")
     ap.add_argument("--apply", action="store_true", help="구글 시트에 두 탭을 실제로 씀")
+    ap.add_argument("--homepage-check", action="store_true",
+                    help="홈페이지 없는 브랜드는 네이버로 찾고, 홈페이지 하단 사업자번호로 검증 + 하단 주소로 주소 확인 (homepage_check.py)")
+    ap.add_argument("--homepage-workers", type=int, default=16, help="홈페이지 확인 동시 방문 수")
     ap.add_argument("--fill-sales", action="store_true",
                     help="0-2에서 채운 공정위 값을 0. 영업 시트의 빈 칸에도 씀 (--apply 와 함께, 쓰기 전 백업 탭)")
     ap.add_argument("--prune-sales", action="store_true",
@@ -617,6 +669,8 @@ def main():
         print(f"영업 시트 '{ws.title}'에서 담당자 정보가 있는 브랜드 {len(contacts):,}개 / 0-1 탭 기존 담당자 {len(old):,}개")
     keys = (set(mf["공정위 연결키"]) | {k for r in sales for k in r["_keys"]}) - {""}
     ftc_map = {k: ftc_map_all[k] for k in keys if k in ftc_map_all}
+    if args.homepage_check:
+        ftc_map = apply_homepage_check(ftc_map, sales, args.homepage_workers)
     print(f"마이프차 브랜드 중 공정위 자료와 연결 {sum(1 for k in mf['공정위 연결키'] if k in ftc_map):,}/{len(mf):,}개")
     found = found_contacts(args.contacts) if args.contacts else {}
     if args.contacts:
