@@ -48,14 +48,15 @@ MF_COLS = [
     "마이프차 브랜드ID", "브랜드", "가맹본부(회사)", "마이프차 본사ID", "업종(마이프차)", "세부업종(마이프차)",
     "가맹점수(마이프차)", "직영점수(마이프차)", "표시매장수(마이프차)", *CONTACT_LABELS, CONTACT_SRC, "홈페이지",
     "창업비용(만원)", "창업비용 구간", "사이트등록번호", "브랜드관리번호", "정보공개서 갱신일", "가맹사업 시작일",
-    "마이프차 URL", "수집일",
+    "마이프차 URL", "수집일", "_strike",
 ]
 MERGED_COLS = [
     "기준", "가맹본부(회사)", "사업자번호", "브랜드", "브랜드관리번호", "홈페이지", "주소", "변경이전주소", "주소(대분류)", "업종",
     "매장수 (개)", "가맹점수", "직영점수", "표시매장수(마이프차)", "창업비용(만원)", "창업비용 구간",
     "정보공개서 갱신일", "가맹사업 시작일", *CONTACT_LABELS, CONTACT_SRC,
-    "마이프차 URL", "공정위 기준년도", "비고", "갱신일",
+    "마이프차 URL", "공정위 기준년도", "비고", "갱신일", "_strike",
 ]
+# _strike: 취소선을 그을 칸 이름(쉼표로). 시트에 쓸 때 값에서는 빼고 서식으로만 반영한다.
 SALES_COLS = ["가맹본부(회사)", "사업자번호", "브랜드", "브랜드관리번호", "홈페이지", "주소", "변경이전주소", "주소(대분류)", "업종",
               "매장수 (개)", "가맹점수", "직영점수", *CONTACT_LABELS]
 MF_INFO = ["표시매장수(마이프차)", "창업비용(만원)", "창업비용 구간", "정보공개서 갱신일", "가맹사업 시작일", "마이프차 URL"]
@@ -320,12 +321,35 @@ def sales_sheet_changes(sales, merged_rows):
     return changes
 
 
+def sales_strikes(sh, ws):
+    """0. 영업 시트에서 취소선이 그어진 칸 → {행 번호(1부터): {열 번호(0부터)}} (칸 전체 또는 글자 일부라도)."""
+    res = sh.fetch_sheet_metadata(params={
+        "ranges": f"'{ws.title}'", "includeGridData": "true",
+        "fields": "sheets(data(rowData(values(userEnteredFormat(textFormat(strikethrough)),textFormatRuns(format(strikethrough))))))"})
+    out = {}
+    for ri, row in enumerate(res["sheets"][0]["data"][0].get("rowData", []), 1):
+        for ci, cell in enumerate(row.get("values", [])):
+            if cell.get("userEnteredFormat", {}).get("textFormat", {}).get("strikethrough") or \
+                    any(r.get("format", {}).get("strikethrough") for r in cell.get("textFormatRuns", [])):
+                out.setdefault(ri, set()).add(ci)
+    return out
+
+
+def mark_strikes(sales, strikes):
+    """영업 시트 행마다 취소선이 그어진 칸 이름 (r['_strike'])."""
+    for r in sales:
+        cells = strikes.get(r["_row"], set())
+        r["_strike"] = {label for label, ci in r["_cols"].items() if ci is not None and ci in cells}
+    return sales
+
+
 def contacts_by_key(sales):
     """영업 시트 행의 담당자 칸 → 연결 key별 (번호·이름으로 연결된 행)."""
     out = {}
     for r in sales:
         rec = {k: r.get(k, "") for k in CONTACT_LABELS}
         if any(rec.values()):
+            rec["_strike"] = r.get("_strike", set()) & set(CONTACT_LABELS)
             for k in r["_keys"]:
                 out.setdefault(k, rec)
     return out
@@ -403,6 +427,9 @@ def mf_table(mf, ftc_map, sales, old, found):
             if filled:
                 srcs.append((rec.get(CONTACT_SRC) or "") if label_src == "기존" else label_src)
         row[CONTACT_SRC] = " + ".join(dict.fromkeys(s for s in srcs if s))
+        srec = sales.get(m["공정위 연결키"], {}) if m["공정위 연결키"] else {}
+        row["_strike"] = ",".join(k for k in CONTACT_LABELS   # 영업 시트에서 취소선이 그어진 담당자 값이면 여기도
+                                  if k in srec.get("_strike", ()) and row[k] and row[k] == srec.get(k))
         rows.append(row)
     return pd.DataFrame(rows, columns=MF_COLS).fillna("")
 
@@ -461,7 +488,8 @@ def merged_table(sales, mf, ftc_map, mf_tab):
         rows.append({"기준": "공통" if m else "기존", **row, **{k: (m or {}).get(k, "") for k in MF_INFO},
                      CONTACT_SRC: "영업 시트" if any(r.get(k) for k in CONTACT_LABELS) else "",
                      "공정위 기준년도": f.get("공정위 기준년도", "") if f and (filled or r["_match"] != "본사") else "",
-                     "비고": " / ".join(notes), "갱신일": today})
+                     "비고": " / ".join(notes), "갱신일": today,
+                     "_strike": ",".join(c for c in SALES_COLS if c in r.get("_strike", ()) and row.get(c) == r.get(c))})
     for m in mf.to_dict("records"):
         if m["마이프차 브랜드ID"] in used_ids or (m["공정위 연결키"] and m["공정위 연결키"] in used):
             continue   # 영업 시트에 이미 있는 브랜드
@@ -482,6 +510,7 @@ def merged_table(sales, mf, ftc_map, mf_tab):
             **{k: m.get(k, "") for k in MF_INFO},
             **{k: c.get(k, "") for k in CONTACT_LABELS + [CONTACT_SRC]},
             "공정위 기준년도": f.get("공정위 기준년도", ""), "비고": note, "갱신일": today,
+            "_strike": c.get("_strike", ""),
         })
     df = pd.DataFrame(rows, columns=MERGED_COLS).fillna("")
     for c in MF_INFO:   # 마이프차 정보가 없으면 '-'
@@ -502,6 +531,8 @@ def contact_targets(mf_tab, lo, hi):
 def write_tab(sh, title, df, index):
     """탭을 통째로 새 내용으로 (없으면 만듦). index = 탭 위치(0부터). 첫 행 머리글 고정·굵게."""
     import gspread
+    strike = df["_strike"] if "_strike" in df.columns else None
+    df = df.drop(columns=["_strike"], errors="ignore")
     rows, cols = len(df) + 1, len(df.columns)
     try:
         ws = sh.worksheet(title)
@@ -521,6 +552,23 @@ def write_tab(sh, title, df, index):
                                                        "backgroundColor": {"red": 0.87, "green": 0.91, "blue": 1}}},
                         "fields": "userEnteredFormat(textFormat,backgroundColor)"}},
     ]})
+    # 취소선: 먼저 전부 지우고(지난번 위치가 남지 않게) 영업 시트에서 그어진 칸만 다시 긋는다
+    col_of = {c: i for i, c in enumerate(df.columns)}
+    reqs = [{"repeatCell": {"range": {"sheetId": ws.id, "startRowIndex": 1, "endRowIndex": rows},
+                            "cell": {"userEnteredFormat": {"textFormat": {"strikethrough": False}}},
+                            "fields": "userEnteredFormat.textFormat.strikethrough"}}]
+    if strike is not None:
+        for i, labels in enumerate(strike.tolist()):
+            for lab in filter(None, str(labels).split(",")):
+                if lab in col_of:
+                    reqs.append({"repeatCell": {
+                        "range": {"sheetId": ws.id, "startRowIndex": i + 1, "endRowIndex": i + 2,
+                                  "startColumnIndex": col_of[lab], "endColumnIndex": col_of[lab] + 1},
+                        "cell": {"userEnteredFormat": {"textFormat": {"strikethrough": True}}},
+                        "fields": "userEnteredFormat.textFormat.strikethrough"}})
+    sh.batch_update({"requests": reqs})
+    if len(reqs) > 1:
+        print(f"    {title}: 취소선 {len(reqs) - 1:,}칸 (영업 시트와 같게)", flush=True)
 
 
 def main():
@@ -562,6 +610,8 @@ def main():
             raise SystemExit(f"--url의 gid가 '{ws.title}' 탭입니다. 영업 시트(0. 탭)를 연 상태의 URL을 넣어 주세요.")
         values = ws.get_all_values()
         sales = resolve_sales(sales_rows(values), ftc_names, mf_names, hq_names, ftc_map_all)
+        sales = mark_strikes(sales, sales_strikes(sh, ws))
+        print(f"영업 시트 취소선 칸 {sum(len(r['_strike']) for r in sales):,}개 (0-1·0-2에도 같게 표시)")
         contacts = contacts_by_key(sales)
         old = tab_contacts(sh)
         print(f"영업 시트 '{ws.title}'에서 담당자 정보가 있는 브랜드 {len(contacts):,}개 / 0-1 탭 기존 담당자 {len(old):,}개")
@@ -606,8 +656,8 @@ def main():
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
     prev = os.path.join(config.OUTPUT_DIR, "통합_미리보기.xlsx")
     with pd.ExcelWriter(prev) as w:
-        mf_tab.to_excel(w, sheet_name="0-1 마이프차", index=False)
-        merged.to_excel(w, sheet_name="0-2 공정위+마이프차", index=False)
+        mf_tab.drop(columns=["_strike"]).to_excel(w, sheet_name="0-1 마이프차", index=False)
+        merged.drop(columns=["_strike"]).to_excel(w, sheet_name="0-2 공정위+마이프차", index=False)
     print(f"미리보기 → {prev}")
 
     if not args.apply:
