@@ -310,11 +310,11 @@ python sync_myfranchise.py --apply --fill-sales --prune-sales    # + 확인 안 
 **담당자 칸** (담당자·직책·부서·담당자연락처·담당자이메일·이메일 확인 페이지·담당자 출처) — 칸마다 빈 칸만 이 순서로
 1. 0-1 탭에 이미 적혀 있던 값 (지난 갱신 결과, 사람이 고친 값은 유지)
 2. 영업 시트(0. 탭)에 같은 브랜드관리번호로 적힌 값
-3. `find_contacts.py` 홈페이지 탐색 — 담당자 칸이 모두 비었고 홈페이지(공정위 등록)가 있으며 표시매장수 20~100인 브랜드만.
+3. `find_contacts.py` 홈페이지 탐색 — 담당자 칸이 모두 비었고 홈페이지(공정위 등록 또는 사업자번호로 검증한 홈페이지)가 있는 브랜드 전부 (영업 시트와 같음).
    영업 시트와 같은 규칙: 이메일 주소는 적지 않고 `이메일 확인 페이지`만 남긴다.
 
 ```bash
-python sync_myfranchise.py --export-contact-targets output/mf_contact_targets.csv   # 탐색 대상 (--stores 0-999999 로 전체)
+python sync_myfranchise.py --export-contact-targets output/mf_contact_targets.csv --homepage-check   # 탐색 대상 (--stores 20-100 처럼 범위 제한 가능)
 python find_contacts.py output/mf_contact_targets.csv --no-email --workers 8 && mv output/summary.csv output/mf_summary.csv
 python sync_myfranchise.py --contacts output/mf_summary.csv --apply
 ```

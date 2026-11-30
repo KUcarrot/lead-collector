@@ -4,7 +4,7 @@
     python sync_myfranchise.py --apply    # 영업 시트 오른쪽에 '0-1. 마이프차 영업시트'·'0-2. 공정위+마이프차' 탭을 통째로 새로 씀
 
     담당자 탐색까지 (run_all.sh 6단계와 같음):
-    python sync_myfranchise.py --export-contact-targets output/mf_contact_targets.csv   # 담당자가 빈 브랜드 (매장수 20~100)
+    python sync_myfranchise.py --export-contact-targets output/mf_contact_targets.csv   # 담당자가 빈 브랜드 (홈페이지 있는 곳 전부)
     python find_contacts.py output/mf_contact_targets.csv --no-email --workers 8 && mv output/summary.csv output/mf_summary.csv
     python sync_myfranchise.py --contacts output/mf_summary.csv --apply
 
@@ -61,7 +61,7 @@ SALES_COLS = ["가맹본부(회사)", "사업자번호", "브랜드", "브랜드
               "매장수 (개)", "가맹점수", "직영점수", *CONTACT_LABELS]
 MF_INFO = ["표시매장수(마이프차)", "창업비용(만원)", "창업비용 구간", "정보공개서 갱신일", "가맹사업 시작일", "마이프차 URL"]
 NO_VALUE = "-"   # 0-2 탭: 마이프차 정보가 없는 칸 (기존 브랜드 중 마이프차에 없는 브랜드 등)
-STORE_RANGE = (20, 100)   # 담당자 탐색 대상: 표시매장수 범위 (영업 시트 신규 브랜드 기준과 같음)
+STORE_RANGE = (0, 10**9)   # 담당자 탐색 대상 표시매장수 범위: 영업 시트처럼 제한 없음 (홈페이지가 있으면 모두 탐색)
 
 
 # ---------------------------------------------------------------------------
@@ -419,9 +419,9 @@ def found_contacts(path):
         mid = r.get("마이프차 브랜드ID", "").strip()
         if not mid:
             continue
-        officer = r.get("자동화_책임자", "").strip()
-        m = re.match(r"^(.*?)\s*(?:\((.*)\))?$", officer)
-        name, title = (m.group(1).strip(), (m.group(2) or "").strip()) if officer else ("", "")
+        officer = re.sub(r"\s+", " ", r.get("자동화_책임자", "")).strip()   # 줄바꿈이 섞인 값도
+        m = re.match(r"^(.*?)\s*(?:\((.*)\))?$", officer, re.S)
+        name, title = (m.group(1).strip(), (m.group(2) or "").strip()) if officer and m else ("", "")
         if not valid_name(name):
             name, title = "", ""
         title = valid_title(title) or ""
@@ -631,7 +631,7 @@ def main():
     ap.add_argument("--contacts", help="find_contacts.py 결과 csv (마이프차 대상으로 돌린 것, 예: output/mf_summary.csv)")
     ap.add_argument("--export-contact-targets", metavar="CSV", help="담당자 탐색 대상(담당자 칸이 빈 브랜드)을 CSV로 내보내고 끝냄")
     ap.add_argument("--stores", default=f"{STORE_RANGE[0]}-{STORE_RANGE[1]}",
-                    help="담당자 탐색 대상 표시매장수 범위 (기본 20-100, 전체는 0-999999)")
+                    help="담당자 탐색 대상 표시매장수 범위 (기본: 제한 없음. 예: 20-100)")
     ap.add_argument("--prev-years", type=int, default=3, help="공정위 자료를 거슬러 찾을 이전 연도 수 (기본 3)")
     ap.add_argument("--no-newer", action="store_true", help="올해+1년(진행 중인 연도) 공정위 자료는 보지 않음")
     ap.add_argument("--apply", action="store_true", help="구글 시트에 두 탭을 실제로 씀")
