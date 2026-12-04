@@ -1,0 +1,209 @@
+"""
+공정위 API 3개를 칼럼 하나도 빼지 않고 받아 브랜드 1개당 1줄로 붙인다 → output/ftc.csv
+
+  python build_ftc.py 2026 2025   # 2025를 바탕으로 2026 값을 덮어씀 (12/4 결정)
+  python build_ftc.py 2025        # 한 해만
+  python build_ftc.py auto        # collect.py --year auto 와 같은 방식 (가장 최근 해 자동 선택)
+  python build_ftc.py             # 기준년도 = config.BASE_YEAR
+
+  여러 해를 주면 앞에 쓴 해가 우선(덮어씀). 새 해 값이 빈칸이면 이전 해 값 유지, 이전 해에만 있는 브랜드도 유지
+  → 덮어쓴 줄의 '가맹사업기준년도'는 새 해로 바뀐다
+
+붙이는 기준
+  - 브랜드 목록 + 가맹본부 일반정보: 사업자등록번호(brno)
+  - 브랜드 목록 + 가맹점·직영점: 브랜드관리번호(brandMnno)
+    · 가맹점·직영점은 지역별 여러 줄 → 기존 방식(transform.aggregate_store_counts)과 같이
+      '전체' 줄만 쓰고, 없으면 지역별 숫자를 더한다
+  - 같은 칼럼이 여러 API에 있으면 하나만 남긴다 (브랜드 목록 값 우선, 빈칸만 다른 API 값으로 채움)
+  - 같은 브랜드관리번호에 본부가 2곳 이상인 브랜드 (지은님 규칙, 12/4)
+    1. 브랜드명이 다르면 → 2줄 유지
+    2. 사업자번호가 같으면 → 나중 JNG 번호로 1줄
+    3. 다르면 국세청 사업자 상태조회 → 한쪽만 폐업이면 살아 있는 쪽 1줄, 폐업 쪽은 '이전 가맹본부' 칸에
+    4. 둘 다 계속사업자면 → 2줄 + 비고 '본부 확인필요' (사람이 확인)
+       규칙에 없는 경우(휴업, 둘 다 폐업, 조회 실패)도 지우지 않고 4번처럼 2줄 + '본부 확인필요'
+    본부 2곳 이상 브랜드 줄에는 '사업자상태' 칸에 국세청 조회 결과를 남긴다 (어떤 경우였는지 확인용)
+    국세청 API: 공공데이터포털 15081808 활용신청 필요 (인증키는 DATA_GO_KR_KEY 그대로)
+"""
+import os
+import sys
+from urllib.parse import unquote
+
+import pandas as pd
+from dotenv import load_dotenv
+
+import config
+import sources
+from dump_apis import KOREAN
+
+NATIONWIDE = ["전체", "전국", "합계", "계", "총계"]  # transform.aggregate_store_counts 와 같은 값
+COUNT_COLS = ["frcsCnt", "dmsCnt", "allFrcsDmsCnt"]
+
+
+def get_years():
+    args = sys.argv[1:] or [str(config.BASE_YEAR)]
+    return [sources.latest_year(print) if a.lower() == "auto" else int(a) for a in args]
+
+
+def fetch(api, year):
+    # dtype=object: 빈칸이 섞인 숫자 칸이 35 → 35.0 으로 바뀌지 않게
+    rows = sources.data_go_kr_get(api["url"], {api["year_param"]: year})
+    return pd.DataFrame(rows, dtype=object).astype("string")
+
+
+def one_row_per_brand(store):
+    """지역별 여러 줄 → 브랜드·본부당 1줄 ('전체' 줄 우선, 없으면 지역 합산)"""
+    keys = ["brandMnno", "jnghdqrtrsMnno"]
+    is_nat = store["areaNm"].str.strip().isin(NATIONWIDE)
+    nat = store[is_nat].drop_duplicates(keys)
+    rest = store[~store.set_index(keys).index.isin(nat.set_index(keys).index)]
+    if len(rest):
+        nums = rest[keys + COUNT_COLS].copy()
+        for c in COUNT_COLS:
+            nums[c] = pd.to_numeric(nums[c], errors="coerce")
+        summed = nums.groupby(keys, as_index=False)[COUNT_COLS].sum(min_count=1)
+        summed[COUNT_COLS] = summed[COUNT_COLS].astype("Int64")  # 합산 결과도 35.0 이 아니라 35
+        first = rest.drop(columns=COUNT_COLS).drop_duplicates(keys)
+        rest = first.merge(summed, on=keys, how="left").astype("string")
+    print(f"  가맹점·직영점: '전체' 줄 {len(nat):,}개 / 지역 합산 {len(rest):,}개")
+    return pd.concat([nat, rest], ignore_index=True).drop(columns=["areaNm"])
+
+
+def merge_keep_one(left, right, on):
+    """같은 칼럼은 하나만: 왼쪽 값 우선, 왼쪽이 빈칸이면 오른쪽 값"""
+    same = [c for c in right.columns if c in left.columns and c not in on]
+    m = left.merge(right, on=on, how="left", suffixes=("", "__r"))
+    for c in same:
+        m[c] = m[c].where(m[c].notna() & (m[c].str.strip() != ""), m[f"{c}__r"])
+    return m.drop(columns=[f"{c}__r" for c in same])
+
+
+NTS_URL = "https://api.odcloud.kr/api/nts-businessman/v1/status"
+
+
+def nts_status(brnos):
+    """국세청 사업자 상태조회 → {사업자번호: '계속사업자'/'휴업자'/'폐업자'/''} (1회 100건)"""
+    key = unquote((os.environ.get("DATA_GO_KR_KEY") or "").strip().strip('"').strip("'"))
+    out = {}
+    brnos = sorted({str(b) for b in brnos})
+    for i in range(0, len(brnos), 100):
+        r = sources.SESSION.post(NTS_URL, params={"serviceKey": key},
+                                 json={"b_no": brnos[i:i + 100]}, timeout=sources.TIMEOUT)
+        if r.status_code != 200:
+            raise sources.ApiError(f"국세청 상태조회 HTTP {r.status_code}: {r.text[:300]}")
+        for d in r.json().get("data", []):
+            out[str(d.get("b_no"))] = d.get("b_stt") or ""
+    return out
+
+
+def resolve_two_hq(ftc):
+    """같은 브랜드관리번호에 본부가 2곳 이상인 줄 정리 (지은님 규칙 1~4)"""
+    ftc["이전 가맹본부"] = pd.NA
+    ftc["비고"] = pd.NA
+    ftc["사업자상태"] = pd.NA   # 본부 2곳 이상 브랜드 줄에만: 계속사업자/휴업자/폐업자/조회안됨 (국세청)
+    dup = ftc[ftc["brandMnno"].duplicated(keep=False)]
+    if dup.empty:
+        return ftc, []
+    status = nts_status(dup["brno"])
+    ftc.loc[dup.index, "사업자상태"] = dup["brno"].map(lambda b: status.get(str(b)) or "조회안됨")
+
+    drop, log = [], []
+    for no, g in dup.groupby("brandMnno"):
+        name = " / ".join(g["brandNm"].unique())
+        if g["brandNm"].nunique() > 1:                                   # 규칙 1
+            log.append((no, name, "1. 브랜드명 다름 → 2줄 유지"))
+            continue
+        if g["brno"].nunique() == 1:                                      # 규칙 2
+            keep = g["jnghdqrtrsMnno"].idxmax()
+            drop += [i for i in g.index if i != keep]
+            log.append((no, name, f"2. 사업자번호 같음 → {g.at[keep, 'jnghdqrtrsMnno']} 1줄"))
+            continue
+        st = g["brno"].map(lambda b: status.get(str(b), ""))
+        alive, closed = g[st == "계속사업자"], g[st == "폐업자"]
+        states = ", ".join(f"{g.at[i, 'jnghdqrtrsConmNm']}={st[i] or '조회안됨'}" for i in g.index)
+        if len(alive) == 1 and len(alive) + len(closed) == len(g):        # 규칙 3
+            keep = alive.index[0]
+            ftc.at[keep, "이전 가맹본부"] = " / ".join(closed["jnghdqrtrsConmNm"].dropna())
+            drop += list(closed.index)
+            log.append((no, name, f"3. 한쪽 폐업 → 계속사업자 1줄 ({states})"))
+        else:                                                             # 규칙 4 (+ 규칙에 없는 경우)
+            ftc.loc[g.index, "비고"] = "본부 확인필요"
+            log.append((no, name, f"4. 2줄 + 본부 확인필요 ({states})"))
+    return ftc.drop(index=drop), log
+
+
+def build_year(year):
+    """한 해의 공정위 3개 API → 브랜드·본부당 1줄 (영문 칼럼)"""
+    print(f"\n[{year}] 1) 브랜드 목록 받는 중…", flush=True)
+    brand = fetch(config.BRAND_MASTER_API, year)
+    print(f"[{year}] 2) 가맹본부 일반정보 받는 중…", flush=True)
+    hq = fetch(config.HQ_INFO_APIS[0], year)
+    print(f"[{year}] 3) 가맹점·직영점 받는 중 (약 20만 행, 몇 분 걸림)…", flush=True)
+    store = one_row_per_brand(fetch(config.STORE_COUNT_API, year))
+    print(f"  → 브랜드 {len(brand):,}개")
+
+    # 본부 상호명: 브랜드 목록 corpNm 과 일반정보 jnghdqrtrsConmNm 은 같은 뜻 → 하나로
+    brand = brand.rename(columns={"corpNm": "jnghdqrtrsConmNm"})
+
+    ftc = merge_keep_one(brand, hq.drop_duplicates("brno"), on=["brno"])
+    # 매장 수: 브랜드관리번호+본부관리번호가 같은 짝 우선, 없으면 브랜드관리번호만으로
+    pair = merge_keep_one(ftc, store.drop_duplicates(["brandMnno", "jnghdqrtrsMnno"]),
+                          on=["brandMnno", "jnghdqrtrsMnno"])
+    only = merge_keep_one(ftc, store.drop_duplicates("brandMnno").drop(columns=["jnghdqrtrsMnno"]),
+                          on=["brandMnno"])
+    miss = pair["allFrcsDmsCnt"].isna()
+    pair.loc[miss] = only.loc[miss, pair.columns].values
+    return pair
+
+
+def main():
+    load_dotenv()
+    years = get_years()
+    print(f"기준년도 {' → '.join(map(str, years))} (앞이 우선)")
+
+    # 뒤에 쓴 해(예: 2025)를 바탕으로 깔고, 앞에 쓴 해(예: 2026)에 있는 브랜드는 그 해 값으로 덮어쓴다
+    #  - 덮어쓴 줄에서 새 해 값이 빈칸인 칸은 바탕 해의 같은 브랜드·같은 본부 값을 그대로 둔다
+    #  - 새 해에만 있는 브랜드(신규)는 추가된다
+    keys = ["brandMnno", "jnghdqrtrsMnno"]
+    ftc = None
+    for year in reversed(years):
+        new = build_year(year)
+        if ftc is None:
+            ftc = new
+            continue
+        old = ftc
+        keep_old = old[~old["brandMnno"].isin(new["brandMnno"])]          # 새 해에 없는 브랜드는 그대로
+        base = old.drop_duplicates(keys).set_index(keys)
+        new = new.set_index(keys)
+        filled = new.combine_first(base.reindex(new.index))[new.columns.union(base.columns, sort=False)]
+        n_fill = int((new.isna() & filled[new.columns].notna()).sum().sum())
+        ftc = pd.concat([keep_old, filled.reset_index()], ignore_index=True)
+        print(f"  → {year}년으로 덮어쓴 브랜드 {new.index.get_level_values(0).nunique():,}개"
+              f" (빈칸이라 이전 해 값 유지한 칸 {n_fill:,}개) / 이전 해 그대로 {keep_old['brandMnno'].nunique():,}개")
+
+    unknown = [c for c in ftc.columns if c not in KOREAN]
+    print("\n4) 본부 2곳 브랜드 정리 (국세청 사업자 상태조회)…", flush=True)
+    ftc, two_hq_log = resolve_two_hq(ftc)
+    ftc = ftc.rename(columns=KOREAN)
+
+    os.makedirs(config.OUTPUT_DIR, exist_ok=True)
+    out = os.path.join(config.OUTPUT_DIR, "ftc.csv")
+    ftc.to_csv(out, index=False, encoding="utf-8-sig")
+
+    n_brand = ftc["브랜드관리번호"].nunique()
+    print(f"\n→ {out}")
+    print(f"  줄 수 {len(ftc):,} / 브랜드 {n_brand:,}개 / 칼럼 {len(ftc.columns)}개")
+    print(f"  기준년도별 줄 수: {ftc['가맹사업기준년도'].value_counts().sort_index().to_dict()}")
+    print(f"  본부 2곳 이상이라 2줄 이상 남은 브랜드: {ftc['브랜드관리번호'].duplicated().sum()}개")
+    for no, name, how in two_hq_log:
+        print(f"    {no} {name}: {how}")
+    print(f"  규칙별 브랜드 수: { {k: sum(1 for *_, h in two_hq_log if h.startswith(k)) for k in '1234'} }")
+    chk = ftc[ftc["비고"] == "본부 확인필요"]
+    print(f"  '본부 확인필요' {len(chk):,}줄의 사업자상태: {chk['사업자상태'].value_counts().to_dict()}")
+    print(f"  본부 정보 못 붙은 줄: {int(ftc['소재지주소'].isna().sum())}")
+    print(f"  매장 수 못 붙은 줄: {int(ftc['전체가맹점직영점수'].isna().sum())}")
+    if unknown:
+        print(f"  한글 이름표에 없는 칼럼(영어 그대로): {unknown}")
+
+
+if __name__ == "__main__":
+    main()
