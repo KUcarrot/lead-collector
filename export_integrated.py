@@ -153,7 +153,7 @@ PLACE_AFTER = [
     ("가맹본부상호명", ["가맹본부상호명(마이프차)", "이전 가맹본부", "비고(본부 정리)"]),
     ("브랜드명", ["브랜드명(마이프차)"]),
     ("가맹점수", ["가맹점수(마이프차)"]),
-    ("홈페이지주소", ["홈페이지 확인", "홈페이지(후보·확인필요)"]),
+    ("홈페이지주소", ["홈페이지(후보·확인필요)"]),
     ("직영점수", ["직영점수(마이프차)"]),
 ]
 
@@ -186,7 +186,7 @@ def add_homepages(result, cache):
     """홈페이지 보강: 공정위 줄 전부 + 공정위에 없더라도 마이프차 '진행중' 줄.
     (공정위에 없고 마이프차에서도 중단·종료인 줄은 찾지 않는다.)
     마이프차만 있는 줄은 사업자번호가 없어 검증할 수 없으므로 후보로만 둔다.
-    - 공정위 홈페이지가 있으면 그대로: 홈페이지 확인 = '공정위 등록'
+    - 공정위 홈페이지가 있으면 그대로
     - 없고, 홈페이지 확인 결과가 '검증됨'이면 홈페이지주소에 채움
     - '후보'면 홈페이지(후보·확인필요) 칸에만 둠"""
     groups = result.attrs.get("column_groups", {})
@@ -214,9 +214,11 @@ def add_homepages(result, cache):
         else:
             status.append(found.get("status", "") if found else "")
             candidate.append("")
-    result = result.assign(**{"홈페이지주소": homepage, "홈페이지 확인": status, "홈페이지(후보·확인필요)": candidate})
+    # 어디서 온 값인지는 칸으로 두지 않고 실행 요약에만 출력한다 (후보는 이미 칸 이름에 표시됨).
+    result = result.assign(**{"홈페이지주소": homepage, "홈페이지(후보·확인필요)": candidate})
     result = result[arrange_columns(result.columns)]
-    attrs["column_groups"] = {**groups, "ftc": [*groups.get("ftc", []), "홈페이지 확인", "홈페이지(후보·확인필요)"]}
+    attrs["column_groups"] = {**groups, "ftc": [*groups.get("ftc", []), "홈페이지(후보·확인필요)"]}
+    attrs["homepage_summary"] = pd.Series(status).replace("", "(없음)").value_counts().to_dict()
     result.attrs.update(attrs)
     return result
 
@@ -419,7 +421,7 @@ def main():
         result = add_homepages(result, homepages)
         checked = sorted({v.get("checked", "") for v in homepages.values() if v.get("checked")})
         print(f"홈페이지 확인 결과({args.homepage_cache}, 확인일 {checked[0] if checked else '?'}~{checked[-1] if checked else '?'}): "
-              f"{result['홈페이지 확인'].replace('', '(없음)').value_counts().to_dict()}")
+              f"{result.attrs.get('homepage_summary', {})}")
     if result.attrs.get("ftc_rows_retained") != len(ftc):
         raise SystemExit(f"공정위 행 보존 오류: 입력 {len(ftc):,}행, 통합 {result.attrs.get('ftc_rows_retained', 0):,}행")
     stamp = dt.datetime.now()
