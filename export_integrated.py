@@ -141,6 +141,9 @@ def canonicalize_myfranchise_columns(df):
     return df
 
 
+KEY_COLUMNS = ["공정위", "마이프차"]
+
+
 def build(ftc, mf):
     ftc = ftc.fillna("").astype(str)
     mf = mf.fillna("").astype(str)
@@ -203,9 +206,18 @@ def build(ftc, mf):
                     row[col] = mv
                 elif mv and clean(fv) != clean(mv):
                     row[f"{col}(마이프차)"] = mv
-        row["출처"] = "공정위만" if frow and not mrow else "마이프차만" if mrow and not frow else "공정위+마이프차"
+        # 맨 앞 두 칸: 공정위 정보공개서에 있는지, 마이프차에서 어떤 상태인지
+        state = str(row.pop("탐색 상태", "") or "").strip() if mrow else ""
+        row["공정위"] = "있음" if frow else "없음"
+        row["마이프차"] = (state or "있음") if mrow else "없음"
         rows.append(row)
-    result = pd.DataFrame(rows).fillna("")
+    ftc_cols = [c for c in ftc.columns if c != "탐색 상태"]
+    mf_cols = [c for c in mf.columns if c not in ftc_cols and c != "탐색 상태"]
+    seen = set(KEY_COLUMNS) | set(ftc_cols) | set(mf_cols)
+    extra = [c for row in rows for c in row if c not in seen and not seen.add(c)]
+    groups = {"key": KEY_COLUMNS, "ftc": ftc_cols, "mf": mf_cols + extra}
+    result = pd.DataFrame(rows, columns=[*KEY_COLUMNS, *ftc_cols, *mf_cols, *extra]).fillna("")
+    result.attrs["column_groups"] = groups
     result.attrs["ftc_input_rows"] = input_ftc_count
     result.attrs["ftc_rows_retained"] = len(ftc)
     return result
@@ -220,12 +232,10 @@ def upload_sheet(df, url):
     title = "통합"
     try:
         ws = sh.worksheet(title)
-        old = ws.get_all_values()
-        old_cols = old[0] if old else []
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(title=title, rows=max(2, len(df) + 1), cols=max(1, len(df.columns)))
-        old_cols = []
-    cols = list(dict.fromkeys([*(c for c in old_cols if c), *df.columns]))
+    # 통합 탭은 이 도구만 쓰는 탭이라 매번 이번 결과의 칸 순서 그대로 다시 쓴다.
+    cols = list(df.columns)
     ws.resize(rows=max(2, len(df) + 1), cols=max(1, len(cols)))
     ws.clear()
     values = [cols]
@@ -233,15 +243,63 @@ def upload_sheet(df, url):
         values.append([str(row.get(c, "") or "") for c in cols])
     for start in range(0, len(values), 5000):
         ws.update(values[start:start + 5000], f"A{start + 1}", value_input_option="RAW")
-    sh.batch_update({"requests": sheet_layout_requests(sh, ws.id, len(cols))})
+    closed = strike_rows(df)
+    sh.batch_update({"requests": [*sheet_layout_requests(sh, ws.id, cols, df.attrs.get("column_groups")),
+                                  *strike_requests(ws.id, len(df), len(cols), closed)]})
+    print(f"폐업자 {len(closed):,}줄 가운데줄 표시")
     print(f"구글 시트 '{title}' 탭에 {len(df):,}행 기록 완료")
 
 
-HEADER_GRAY = {"red": 0.85, "green": 0.85, "blue": 0.85}
+def strike_rows(df):
+    """가운데줄을 그을 데이터 줄 번호(0부터): 국세청 사업자상태가 폐업자인 줄"""
+    if "사업자상태" not in df.columns:
+        return []
+    return [i for i, v in enumerate(df["사업자상태"].astype(str).str.strip()) if v == "폐업자"]
 
 
-def sheet_layout_requests(sh, sheet_id, width):
-    """머리글 고정·회색 칠하기, 그리고 '0-2. 공정위+마이프차' 탭 바로 오른쪽으로 옮기기."""
+def strike_requests(sheet_id, n_rows, width, rows):
+    """데이터 줄 전체의 가운데줄을 먼저 지우고, 폐업자 줄(이어진 줄은 묶어서)에만 긋는다."""
+    def strike(start, end, on):
+        return {"repeatCell": {
+            "range": {"sheetId": sheet_id, "startRowIndex": start, "endRowIndex": end,
+                      "startColumnIndex": 0, "endColumnIndex": width},
+            "cell": {"userEnteredFormat": {"textFormat": {"strikethrough": on}}},
+            "fields": "userEnteredFormat.textFormat.strikethrough",
+        }}
+    requests = [strike(1, n_rows + 1, False)] if n_rows else []
+    runs = []
+    for i in rows:
+        if runs and runs[-1][1] == i:
+            runs[-1][1] = i + 1
+        else:
+            runs.append([i, i + 1])
+    # 시트에서는 머리글 다음 줄이 데이터 0번 줄이라 +1
+    return requests + [strike(start + 1, end + 1, True) for start, end in runs]
+
+
+# 머리글 색: 맨 앞 두 칸은 진한 회색, 공정위 칸은 중간 회색, 마이프차 칸은 옅은 회색
+HEADER_COLORS = {
+    "key": {"red": 0.72, "green": 0.72, "blue": 0.72},
+    "ftc": {"red": 0.85, "green": 0.85, "blue": 0.85},
+    "mf": {"red": 0.95, "green": 0.95, "blue": 0.95},
+}
+
+
+def header_color_runs(cols, groups):
+    """칸 순서대로 같은 색이 이어지는 구간 [(시작, 끝, 색)]"""
+    group_of = {c: g for g, names in (groups or {}).items() for c in names}
+    runs = []
+    for i, col in enumerate(cols):
+        color = HEADER_COLORS[group_of.get(col, "ftc")]
+        if runs and runs[-1][2] == color and runs[-1][1] == i:
+            runs[-1] = (runs[-1][0], i + 1, color)
+        else:
+            runs.append((i, i + 1, color))
+    return runs
+
+
+def sheet_layout_requests(sh, sheet_id, cols, groups=None):
+    """머리글 고정·색 칠하기, 그리고 '0-2. 공정위+마이프차' 탭 바로 오른쪽으로 옮기기."""
     properties = {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}}
     fields = "gridProperties.frozenRowCount"
     merged_tab = getattr(config, "GSHEET_MERGED_TAB", "0-2. 공정위+마이프차")
@@ -252,12 +310,12 @@ def sheet_layout_requests(sh, sheet_id, width):
         fields += ",index"
     return [
         {"updateSheetProperties": {"properties": properties, "fields": fields}},
-        {"repeatCell": {
+        *({"repeatCell": {
             "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
-                      "startColumnIndex": 0, "endColumnIndex": width},
-            "cell": {"userEnteredFormat": {"backgroundColor": HEADER_GRAY, "textFormat": {"bold": True}}},
+                      "startColumnIndex": start, "endColumnIndex": end},
+            "cell": {"userEnteredFormat": {"backgroundColor": color, "textFormat": {"bold": True}}},
             "fields": "userEnteredFormat(backgroundColor,textFormat.bold)",
-        }},
+        }} for start, end, color in header_color_runs(cols, groups)),
     ]
 
 

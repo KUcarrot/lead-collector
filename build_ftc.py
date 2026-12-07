@@ -30,9 +30,11 @@
 """
 import os
 import sys
+import time
 from urllib.parse import unquote
 
 import pandas as pd
+import requests
 from dotenv import load_dotenv
 
 import config
@@ -98,10 +100,18 @@ def nts_status(brnos):
     out = {}
     brnos = sorted({str(b) for b in brnos})
     for i in range(0, len(brnos), 100):
-        r = sources.SESSION.post(NTS_URL, params={"serviceKey": key},
-                                 json={"b_no": brnos[i:i + 100]}, timeout=sources.TIMEOUT)
-        if r.status_code != 200:
-            raise sources.ApiError(f"국세청 상태조회 HTTP {r.status_code}: {r.text[:300]}")
+        for attempt in range(4):   # 응답이 늦거나 일시 오류면 잠깐 쉬고 다시 (최대 3번 재시도)
+            try:
+                r = sources.SESSION.post(NTS_URL, params={"serviceKey": key},
+                                         json={"b_no": brnos[i:i + 100]}, timeout=60)
+            except requests.RequestException:
+                r = None
+            if r is not None and r.status_code == 200:
+                break
+            if attempt == 3:
+                detail = f"HTTP {r.status_code}: {r.text[:300]}" if r is not None else "응답 없음"
+                raise sources.ApiError(f"국세청 상태조회 실패 ({i:,}번째부터 100건): {detail}")
+            time.sleep(5 * (attempt + 1))
         for d in r.json().get("data", []):
             out[str(d.get("b_no"))] = d.get("b_stt") or ""
     return out
@@ -129,12 +139,15 @@ def resolve_two_hq(ftc):
     """같은 브랜드관리번호에 본부가 2곳 이상인 줄 정리 (지은님 규칙 1~4)"""
     ftc["이전 가맹본부"] = pd.NA
     ftc["비고"] = pd.NA
-    ftc["사업자상태"] = pd.NA   # 본부 2곳 이상 브랜드 줄에만: 계속사업자/휴업자/폐업자/조회안됨 (국세청)
+    # 모든 줄의 사업자번호를 국세청에 조회: 계속사업자/휴업자/폐업자/조회안됨/사업자번호 없음
+    brno = ftc["brno"].fillna("").astype(str).str.replace(r"\D", "", regex=True)
+    print(f"  국세청 사업자 상태조회 {brno[brno != ''].nunique():,}건…", flush=True)
+    status = nts_status(brno[brno != ""])
+    ftc["사업자상태"] = brno.map(lambda b: (status.get(b) or "조회안됨") if b else "사업자번호 없음")
+    print(f"  사업자상태: {ftc['사업자상태'].value_counts().to_dict()}")
     dup = ftc[ftc["brandMnno"].duplicated(keep=False)]
     if dup.empty:
         return ftc, []
-    status = nts_status(dup["brno"])
-    ftc.loc[dup.index, "사업자상태"] = dup["brno"].map(lambda b: status.get(str(b)) or "조회안됨")
 
     drop, log = [], []
     for no, g in dup.groupby("brandMnno"):
