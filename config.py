@@ -112,7 +112,7 @@ BRAND_ALIASES = {
 }
 
 # sync_sheet.py 가 업데이트할 영업 시트 (gid = 탭)
-GSHEET_SALES_URL = "https://docs.google.com/spreadsheets/d/1mpVSPEMfr10NruQSeISrZ9pL_MsNaa40UMbovGwKGlg/edit?gid=1707981053"
+GSHEET_SALES_URL = "https://docs.google.com/spreadsheets/d/1Oat-sO7CnR58aqRKzcyMTnDJ1Uej01b6C2MliP5UE6U/edit?gid=1707981053"
 GSHEET_MF_TAB = "0-1. 마이프차 영업시트"      # sync_myfranchise.py가 통째로 다시 쓰는 탭 (영업 시트 바로 오른쪽)
 GSHEET_MERGED_TAB = "0-2. 공정위+마이프차"    # 공정위 + 마이프차 + 영업 시트 담당자 정보
 
