@@ -142,6 +142,30 @@ def canonicalize_myfranchise_columns(df):
 
 
 KEY_COLUMNS = ["공정위", "마이프차"]
+# 마이프차 API 응답을 그대로 담은 칸. 업종·원천세부업종·창업비용 칸에 이미 풀어 둔 값이라 통합에서는 뺀다.
+RAW_MF_COLUMNS = ["업종 분류 원본", "창업비용 원본"]
+# '비고'는 본부가 2곳인 브랜드를 정리한 메모라서 이름으로 뜻이 보이게 바꾼다.
+RENAMED = {"비고": "비고(본부 정리)"}
+# (기준 칸, 그 바로 뒤에 붙일 칸들): 관련 있는 칸을 나란히 둔다.
+PLACE_AFTER = [
+    ("사업자등록번호", ["사업자상태"]),
+    ("가맹본부상호명", ["가맹본부상호명(마이프차)", "이전 가맹본부", "비고(본부 정리)"]),
+    ("브랜드명", ["브랜드명(마이프차)"]),
+    ("가맹점수", ["가맹점수(마이프차)"]),
+    ("직영점수", ["직영점수(마이프차)"]),
+]
+
+
+def arrange_columns(cols):
+    cols = list(cols)
+    for anchor, names in PLACE_AFTER:
+        if anchor not in cols:
+            continue
+        moving = [c for c in names if c in cols]
+        cols = [c for c in cols if c not in moving]
+        at = cols.index(anchor) + 1
+        cols[at:at] = moving
+    return cols
 
 
 def build(ftc, mf):
@@ -165,6 +189,7 @@ def build(ftc, mf):
                            for a, b in zip(mf["비고"], hq_note)]
     # Canonicalize synonymous BrandDB columns before merging.
     mf = canonicalize_myfranchise_columns(mf)
+    mf = mf.drop(columns=[c for c in RAW_MF_COLUMNS if c in mf.columns])
     if "브랜드명" not in ftc.columns and "brandNm" in ftc.columns:
         ftc = ftc.rename(columns={"brandNm": "브랜드명"})
     mf_brand = next((c for c in ("브랜드명", "브랜드", "name") if c in mf.columns), None)
@@ -215,8 +240,11 @@ def build(ftc, mf):
     mf_cols = [c for c in mf.columns if c not in ftc_cols and c != "탐색 상태"]
     seen = set(KEY_COLUMNS) | set(ftc_cols) | set(mf_cols)
     extra = [c for row in rows for c in row if c not in seen and not seen.add(c)]
-    groups = {"key": KEY_COLUMNS, "ftc": ftc_cols, "mf": mf_cols + extra}
+    rename = lambda names: [RENAMED.get(c, c) for c in names]
+    groups = {"key": KEY_COLUMNS, "ftc": rename(ftc_cols), "mf": rename(mf_cols + extra)}
     result = pd.DataFrame(rows, columns=[*KEY_COLUMNS, *ftc_cols, *mf_cols, *extra]).fillna("")
+    result = result.rename(columns=RENAMED)
+    result = result[arrange_columns(result.columns)]
     result.attrs["column_groups"] = groups
     result.attrs["ftc_input_rows"] = input_ftc_count
     result.attrs["ftc_rows_retained"] = len(ftc)
