@@ -1,6 +1,7 @@
 """Merge the prepared FTC and MyFranchise CSVs into 통합.csv."""
 import argparse
 import datetime as dt
+import json
 import os
 import re
 import unicodedata
@@ -152,6 +153,7 @@ PLACE_AFTER = [
     ("가맹본부상호명", ["가맹본부상호명(마이프차)", "이전 가맹본부", "비고(본부 정리)"]),
     ("브랜드명", ["브랜드명(마이프차)"]),
     ("가맹점수", ["가맹점수(마이프차)"]),
+    ("홈페이지주소", ["홈페이지 확인", "홈페이지(후보·확인필요)"]),
     ("직영점수", ["직영점수(마이프차)"]),
 ]
 
@@ -166,6 +168,57 @@ def arrange_columns(cols):
         at = cols.index(anchor) + 1
         cols[at:at] = moving
     return cols
+
+
+HOMEPAGE_VERIFIED = "검증됨(사업자번호 일치)"
+HOMEPAGE_CANDIDATE = "후보(확인필요)"
+
+
+def load_homepage_cache(path):
+    """homepage_check.py 결과 {브랜드 연결키: {homepage, status, checked}}. 파일이 없으면 빈 dict."""
+    if not path or not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as file:
+        return json.load(file)
+
+
+def add_homepages(result, cache):
+    """홈페이지 보강: 공정위 줄 전부 + 공정위에 없더라도 마이프차 '진행중' 줄.
+    (공정위에 없고 마이프차에서도 중단·종료인 줄은 찾지 않는다.)
+    마이프차만 있는 줄은 사업자번호가 없어 검증할 수 없으므로 후보로만 둔다.
+    - 공정위 홈페이지가 있으면 그대로: 홈페이지 확인 = '공정위 등록'
+    - 없고, 홈페이지 확인 결과가 '검증됨'이면 홈페이지주소에 채움
+    - '후보'면 홈페이지(후보·확인필요) 칸에만 둠"""
+    groups = result.attrs.get("column_groups", {})
+    attrs = dict(result.attrs)
+    status, candidate = [], []
+    homepage = result.get("홈페이지주소", pd.Series([""] * len(result), index=result.index)).astype(str).copy()
+    for i, row in result.iterrows():
+        in_ftc = row.get("공정위") == "있음"
+        active_mf = row.get("마이프차") == "진행중"
+        key = brand_key(row.get("브랜드관리번호")) if in_ftc else f"mf:{row.get('브랜드ID', '')}"
+        found = cache.get(key) if in_ftc or active_mf else None
+        if not in_ftc and not active_mf:
+            status.append("")
+            candidate.append("")
+        elif homepage[i].strip():
+            status.append("공정위 등록")
+            candidate.append("")
+        elif in_ftc and found and found.get("status") == HOMEPAGE_VERIFIED and found.get("homepage"):
+            homepage[i] = found["homepage"]
+            status.append(HOMEPAGE_VERIFIED)
+            candidate.append("")
+        elif found and found.get("status") in (HOMEPAGE_VERIFIED, HOMEPAGE_CANDIDATE) and found.get("homepage"):
+            status.append(HOMEPAGE_CANDIDATE)
+            candidate.append(found["homepage"])
+        else:
+            status.append(found.get("status", "") if found else "")
+            candidate.append("")
+    result = result.assign(**{"홈페이지주소": homepage, "홈페이지 확인": status, "홈페이지(후보·확인필요)": candidate})
+    result = result[arrange_columns(result.columns)]
+    attrs["column_groups"] = {**groups, "ftc": [*groups.get("ftc", []), "홈페이지 확인", "홈페이지(후보·확인필요)"]}
+    result.attrs.update(attrs)
+    return result
 
 
 def build(ftc, mf):
@@ -352,6 +405,8 @@ def main():
     ap.add_argument("--ftc", default=os.path.join(config.OUTPUT_DIR, "ftc.csv"), help="공정위 입력 CSV")
     ap.add_argument("--myfranchise", default=os.path.join(config.OUTPUT_DIR, "마이프차_전체갱신.xlsx"),
                     help="마이프차 입력 XLSX/CSV (XLSX는 브랜드DB 탭 사용)")
+    ap.add_argument("--homepage-cache", default=os.path.join(config.OUTPUT_DIR, "homepage_check.json"),
+                    help="homepage_check.py 결과 (검증된 홈페이지는 채우고 후보는 옆 칸에 둠)")
     ap.add_argument("--apply", action="store_true", help="구글 시트의 '통합' 탭만 갱신")
     ap.add_argument("--url", default=config.GSHEET_SALES_URL, help="통합 탭이 있는 스프레드시트 URL")
     args = ap.parse_args()
@@ -359,6 +414,12 @@ def main():
     ftc, mf_path = read_csv(args.ftc), args.myfranchise
     mf = read_myfranchise(mf_path)
     result = build(ftc, mf)
+    homepages = load_homepage_cache(args.homepage_cache)
+    if homepages:
+        result = add_homepages(result, homepages)
+        checked = sorted({v.get("checked", "") for v in homepages.values() if v.get("checked")})
+        print(f"홈페이지 확인 결과({args.homepage_cache}, 확인일 {checked[0] if checked else '?'}~{checked[-1] if checked else '?'}): "
+              f"{result['홈페이지 확인'].replace('', '(없음)').value_counts().to_dict()}")
     if result.attrs.get("ftc_rows_retained") != len(ftc):
         raise SystemExit(f"공정위 행 보존 오류: 입력 {len(ftc):,}행, 통합 {result.attrs.get('ftc_rows_retained', 0):,}행")
     stamp = dt.datetime.now()
