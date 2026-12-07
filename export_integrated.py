@@ -182,6 +182,68 @@ def load_homepage_cache(path):
         return json.load(file)
 
 
+def homepage_targets(result):
+    """홈페이지를 찾아볼 줄: 공정위 홈페이지가 없는 공정위 줄 + 공정위에 없는 마이프차 '진행중' 줄."""
+    items = []
+    for _, row in result.iterrows():
+        if str(row.get("홈페이지주소", "") or "").strip():
+            continue
+        if row.get("공정위") == "있음":
+            key, brno = brand_key(row.get("브랜드관리번호")), row.get("사업자등록번호", "")
+        elif row.get("마이프차") == "진행중":
+            key, brno = f"mf:{row.get('브랜드ID', '')}", ""
+        else:
+            continue
+        if key and key != "mf:":
+            items.append({"key": key, "brand": row.get("브랜드명", ""), "hq": row.get("가맹본부상호명", ""),
+                          "brno": brno, "homepage": "", "address": row.get("소재지주소", "")})
+    return list({item["key"]: item for item in items}.values())
+
+
+def previous_homepages(url):
+    """지난번 통합 탭에 이미 적힌 홈페이지 {키: {homepage, status}} (읽기만 함). 탭이 없으면 빈 dict.
+    홈페이지주소 = 공정위 등록이거나 사업자번호까지 검증된 값, 홈페이지(후보·확인필요) = 후보."""
+    if not url:
+        return {}
+    from dotenv import load_dotenv
+    load_dotenv()
+    from sync_sheet import open_gsheet
+    import gspread
+    sh, _ = open_gsheet(url)
+    try:
+        values = sh.worksheet("통합").get_all_values()
+    except gspread.WorksheetNotFound:
+        return {}
+    if not values:
+        return {}
+    header, found = values[0], {}
+    col = {name: header.index(name) for name in
+           ("공정위", "브랜드관리번호", "브랜드ID", "홈페이지주소", "홈페이지(후보·확인필요)") if name in header}
+    get = lambda row, name: row[col[name]].strip() if name in col and col[name] < len(row) else ""
+    for row in values[1:]:
+        key = brand_key(get(row, "브랜드관리번호")) if get(row, "공정위") == "있음" else f"mf:{get(row, '브랜드ID')}"
+        if not key or key == "mf:":
+            continue
+        if get(row, "홈페이지주소"):
+            found[key] = {"homepage": get(row, "홈페이지주소"), "status": HOMEPAGE_VERIFIED}
+        elif get(row, "홈페이지(후보·확인필요)"):
+            found[key] = {"homepage": get(row, "홈페이지(후보·확인필요)"), "status": HOMEPAGE_CANDIDATE}
+    return found
+
+
+def check_homepages(result, url=None):
+    """홈페이지가 없는 줄만 네이버로 찾는다. 지난번 통합 탭이나 확인 결과 파일에 이미 홈페이지(검증·후보)가
+    있는 브랜드는 다시 찾지 않는다. 결과 {키: {homepage, status}}를 돌려준다. 네이버 검색 API 키가 필요하다."""
+    import homepage_check
+    known = previous_homepages(url)
+    known.update({k: v for k, v in load_homepage_cache(homepage_check.CACHE).items() if v.get("homepage")})
+    items = [item for item in homepage_targets(result) if item["key"] not in known]
+    print(f"홈페이지: 이미 아는 브랜드 {len(known):,}개는 그대로 쓰고, 못 찾은 {len(items):,}개만 네이버로 찾음", flush=True)
+    if items:
+        homepage_check.run(items, workers=16)
+    return {**load_homepage_cache(homepage_check.CACHE), **known}
+
+
 def add_homepages(result, cache):
     """홈페이지 보강: 공정위 줄 전부 + 공정위에 없더라도 마이프차 '진행중' 줄.
     (공정위에 없고 마이프차에서도 중단·종료인 줄은 찾지 않는다.)
@@ -409,6 +471,8 @@ def main():
                     help="마이프차 입력 XLSX/CSV (XLSX는 브랜드DB 탭 사용)")
     ap.add_argument("--homepage-cache", default=os.path.join(config.OUTPUT_DIR, "homepage_check.json"),
                     help="homepage_check.py 결과 (검증된 홈페이지는 채우고 후보는 옆 칸에 둠)")
+    ap.add_argument("--check-homepages", action="store_true",
+                    help="홈페이지가 없는 공정위 줄·마이프차 진행중 줄을 네이버로 찾아 검증한 뒤 채움 (NAVER 키 필요)")
     ap.add_argument("--apply", action="store_true", help="구글 시트의 '통합' 탭만 갱신")
     ap.add_argument("--url", default=config.GSHEET_SALES_URL, help="통합 탭이 있는 스프레드시트 URL")
     args = ap.parse_args()
@@ -416,12 +480,13 @@ def main():
     ftc, mf_path = read_csv(args.ftc), args.myfranchise
     mf = read_myfranchise(mf_path)
     result = build(ftc, mf)
-    homepages = load_homepage_cache(args.homepage_cache)
+    if args.check_homepages:
+        homepages = check_homepages(result, args.url)
+    else:
+        homepages = load_homepage_cache(args.homepage_cache)
     if homepages:
         result = add_homepages(result, homepages)
-        checked = sorted({v.get("checked", "") for v in homepages.values() if v.get("checked")})
-        print(f"홈페이지 확인 결과({args.homepage_cache}, 확인일 {checked[0] if checked else '?'}~{checked[-1] if checked else '?'}): "
-              f"{result.attrs.get('homepage_summary', {})}")
+        print(f"홈페이지 결과: {result.attrs.get('homepage_summary', {})}")
     if result.attrs.get("ftc_rows_retained") != len(ftc):
         raise SystemExit(f"공정위 행 보존 오류: 입력 {len(ftc):,}행, 통합 {result.attrs.get('ftc_rows_retained', 0):,}행")
     stamp = dt.datetime.now()

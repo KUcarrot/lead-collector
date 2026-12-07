@@ -352,7 +352,8 @@ def read_history_sheets(path, titles, id_field):
 
 def load_history(baseline, previous, baseline_tabs, previous_tab, id_field, *, sheet_rows=None,
                  previous_company_ids=None):
-    initial = read_history_sheets(baseline, baseline_tabs, id_field)
+    # 기준 엑셀이 없으면(자동 실행) 구글시트의 이력 탭만으로 최초수집일을 잇는다.
+    initial = read_history_sheets(baseline, baseline_tabs, id_field) if baseline else {}
     history = {
         key: {**row, "최초수집일": row["수집일"], "최종확인일": row["수집일"]}
         for key, row in initial.items()
@@ -896,7 +897,7 @@ def publish_workbook(path, url):
 
 
 def refresh_workbook(args):
-    if args.baseline.resolve() == args.output.resolve():
+    if args.baseline and args.baseline.resolve() == args.output.resolve():
         raise SystemExit("원본 본사DB와 출력 파일 경로는 달라야 합니다")
     if args.previous and args.output.exists() and args.previous.resolve() != args.output.resolve():
         raise SystemExit("출력 파일이 이미 있습니다. 그 파일을 직전 자료로 사용하려면 --previous를 빼세요")
@@ -912,6 +913,9 @@ def refresh_workbook(args):
         workbook_tab: history_rows(baseline_sheets[title][1], title, id_field)
         for workbook_tab, title, id_field in GOOGLE_TABS if title and title in baseline_sheets
     }
+    if not args.baseline and "브랜드DB" not in google_history:
+        # 새 시트에 처음 쓰는 경우: 기준 엑셀이 없으면 이번 수집을 첫 기록으로 삼는다 (모두 '신규', 최초수집일 = 오늘).
+        print("구글시트에 마이프차 이력 탭이 없고 --baseline도 없어, 이번 수집을 첫 기록으로 시작합니다.", flush=True)
     previous_company_ids = defaultdict(set)
     history = load_history(args.baseline, previous,
                            ["브랜드DB(현재탐색)", "가맹중단종료이력"], "브랜드DB", "브랜드ID",
@@ -955,7 +959,7 @@ def main():
     mode.add_argument("--publish-xlsx", type=Path, metavar="FILE", help="검증한 엑셀을 재수집 없이 구글시트에 반영")
     mode.add_argument("--raw", action="store_true", help="중단·종료 포함 공개 검색 응답을 동적 헤더 CSV로 저장")
     mode.add_argument("--check-query", type=Path, metavar="FILE", help="브라우저에서 확인한 franchiseSearch 쿼리와 비교")
-    ap.add_argument("--baseline", type=Path, help="최초수집일 기준인 본사DB 엑셀")
+    ap.add_argument("--baseline", type=Path, help="최초수집일 기준인 본사DB 엑셀 (--apply이고 시트에 이력 탭이 있으면 생략 가능)")
     ap.add_argument("--previous", type=Path, help="처음 갱신할 때 참고할 직전 엑셀")
     ap.add_argument("--output", type=Path, help="갱신 미리보기 엑셀 저장 경로")
     ap.add_argument("--sheet-url", help="반영할 구글 스프레드시트 주소")
@@ -967,8 +971,9 @@ def main():
         publish_workbook(args.publish_xlsx, args.sheet_url)
         return
     if args.refresh_xlsx:
-        if not args.baseline or args.limit is not None:
-            ap.error("--refresh-xlsx에는 --baseline이 필요하고 --limit은 사용할 수 없습니다.")
+        if (not args.baseline and not args.apply) or args.limit is not None:
+            ap.error("--refresh-xlsx에는 --baseline이 필요합니다(--apply로 구글시트에 쓸 때는 생략 가능: "
+                     "시트의 이력 탭을 잇고, 탭이 없으면 첫 기록으로 시작). --limit은 사용할 수 없습니다.")
         if bool(args.sheet_url) != args.apply:
             ap.error("구글시트 반영에는 --sheet-url과 --apply가 함께 필요합니다.")
         if args.delay < 0:

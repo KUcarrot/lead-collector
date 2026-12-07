@@ -29,6 +29,7 @@
     국세청 API: 공공데이터포털 15081808 활용신청 필요 (인증키는 DATA_GO_KR_KEY 그대로)
 """
 import os
+import re
 import sys
 import time
 from urllib.parse import unquote
@@ -45,14 +46,39 @@ NATIONWIDE = ["전체", "전국", "합계", "계", "총계"]  # transform.aggreg
 COUNT_COLS = ["frcsCnt", "dmsCnt", "allFrcsDmsCnt"]
 
 
+def newest_year():
+    """올해 정보공개서 브랜드가 1건이라도 있으면 올해, 아니면 작년."""
+    import datetime as _dt
+    api = config.BRAND_MASTER_API
+    this = _dt.date.today().year
+    try:
+        n = sources.count_rows(api["url"], {api["year_param"]: this, **api["extra_params"]})
+    except sources.ApiError:
+        n = 0
+    year = this if n else this - 1
+    print(f"  기준년도 자동: {this}년 브랜드 {n:,}개 → {year}년부터")
+    return year
+
+
 def get_years():
     """'2026 2025 --fill 2024' → ([2026, 2025], [2024])"""
     args = sys.argv[1:] or [str(config.BASE_YEAR)]
     fill = []
     if "--fill" in args:
         i = args.index("--fill")
-        args, fill = args[:i], [int(a) for a in args[i + 1:]]
-    years = [sources.latest_year(print) if a.lower() == "auto" else int(a) for a in args]
+        args, fill = args[:i], args[i + 1:]
+    # 'auto' = 브랜드 목록이 1건이라도 있는 가장 최근 해, 'auto-1' = 그 전 해
+    # (자동 실행용: auto auto-1 --fill auto-2 → 지금이면 2026 2025 --fill 2024)
+    latest = None
+
+    def year(a):
+        nonlocal latest
+        m = re.fullmatch(r"auto(?:-(\d+))?", a.lower())
+        if not m:
+            return int(a)
+        latest = latest or newest_year()
+        return latest - int(m.group(1) or 0)
+    years, fill = [year(a) for a in args], [year(a) for a in fill]
     return years, fill
 
 

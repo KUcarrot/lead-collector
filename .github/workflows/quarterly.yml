@@ -3,6 +3,8 @@
 #   2) 영업 시트 정리: 빈칸 채움·값 수정·이름 통일·중복 표시·신규 브랜드(총 매장수 20~100)
 #   3) 담당자 탐색 → 4) 담당자 반영 (빈 칸만, 보라색, 이메일 주소는 저장·기입 안 함)
 #   5) 마이프차 브랜드 탐색 수집 → '0-1. 마이프차 영업시트'·'0-2. 공정위+마이프차' 탭 갱신
+#   6) 공정위 3개 API(ftc.csv, 사업자상태 전체 조회) → 7) 마이프차 전체 갱신('0-1 마이프차(중단/종료 반영포함)' 탭)
+#   8) 홈페이지 확인 → '통합' 탭 갱신
 # 반영 전 시트 탭 백업 1개(숨김)를 자동으로 만든다.
 #
 # 필요한 저장소 Secrets: DATA_GO_KR_KEY, NAVER_CLIENT_ID, NAVER_CLIENT_SECRET, GOOGLE_SA_JSON_CONTENT
@@ -28,7 +30,7 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 340   # 담당자 탐색 + 통합 홈페이지 확인까지 (GitHub 최대 360분)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

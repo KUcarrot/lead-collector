@@ -323,9 +323,11 @@ def sales_sheet_changes(sales, merged_rows):
     return changes
 
 
-def apply_homepage_check(ftc_map, sales, workers=16):
+def apply_homepage_check(ftc_map, sales, workers=16, known=None):
     """홈페이지 확보·검증 + 하단 주소 확인 결과를 공정위 칸(ftc_map)에 반영 (homepage_check.py).
-    검증됨(하단 사업자번호 = 공정위 사업자번호)일 때만 홈페이지를 채우고, 하단 주소가 다르면 주소를 바꾼다."""
+    검증됨(하단 사업자번호 = 공정위 사업자번호)일 때만 홈페이지를 채우고, 하단 주소가 다르면 주소를 바꾼다.
+    known = 지난번 통합 탭에서 읽은 {키: {homepage, status}}. 여기 있는 브랜드는 네이버로 다시 찾지 않고
+    그 주소를 열어 확인만 한다 (네이버 검색은 홈페이지를 못 찾은 브랜드만)."""
     import homepage_check as H
     from sync_sheet import blank
     sales_home = {}
@@ -333,12 +335,19 @@ def apply_homepage_check(ftc_map, sales, workers=16):
         if not blank(r.get("홈페이지")):
             for k in r["_keys"]:
                 sales_home.setdefault(k, r["홈페이지"])
-    items = []
+    known = known or {}
+    items, reused = [], set()
     for k, f in ftc_map.items():
         if not f.get("사업자번호"):
             continue   # 사업자번호가 없으면 검증할 수 없음
+        homepage = f.get("홈페이지") or sales_home.get(k, "")
+        if not homepage and (known.get(k) or {}).get("homepage"):
+            homepage = known[k]["homepage"]
+            reused.add(k)
         items.append({"key": k, "brand": f.get("_브랜드", ""), "hq": f.get("가맹본부(회사)", ""), "brno": f["사업자번호"],
-                      "homepage": f.get("홈페이지") or sales_home.get(k, ""), "address": f.get("주소", "")})
+                      "homepage": homepage, "address": f.get("주소", "")})
+    print(f"홈페이지: 지난번 통합 탭 값으로 네이버 검색을 건너뛴 브랜드 {len(reused):,}개 / "
+          f"네이버로 찾을 브랜드 {sum(1 for it in items if not it['homepage']):,}개")
     res = H.run(items, workers=workers)
     n_home = n_addr = n_cand = 0
     for k, r in res.items():
@@ -351,7 +360,7 @@ def apply_homepage_check(ftc_map, sales, workers=16):
             if r.get("address_changed"):
                 f["_prev_addr"], f["주소"], f["_addr_src"] = f.get("주소", ""), r["footer_address"], "홈페이지"
                 n_addr += 1
-        elif r.get("homepage") and r.get("searched"):
+        elif r.get("homepage") and (r.get("searched") or k in reused):
             f["_hp_candidate"] = r["homepage"]
             n_cand += 1
     print(f"홈페이지: 새로 확보(검증됨) {n_home:,} / 후보(확인필요) {n_cand:,} · 주소: 홈페이지 하단 주소로 변경 {n_addr:,}")
@@ -670,7 +679,8 @@ def main():
     keys = (set(mf["공정위 연결키"]) | {k for r in sales for k in r["_keys"]}) - {""}
     ftc_map = {k: ftc_map_all[k] for k in keys if k in ftc_map_all}
     if args.homepage_check:
-        ftc_map = apply_homepage_check(ftc_map, sales, args.homepage_workers)
+        from export_integrated import previous_homepages
+        ftc_map = apply_homepage_check(ftc_map, sales, args.homepage_workers, known=previous_homepages(args.url))
     print(f"마이프차 브랜드 중 공정위 자료와 연결 {sum(1 for k in mf['공정위 연결키'] if k in ftc_map):,}/{len(mf):,}개")
     found = found_contacts(args.contacts) if args.contacts else {}
     if args.contacts:
@@ -734,9 +744,12 @@ def update_sales_sheet(sh, ws, changes, prune):
         print("0. 영업 시트: 바꿀 것 없음")
         return
     stamp = dt.datetime.now().strftime("%m%d_%H%M")
-    bk = sh.duplicate_sheet(ws.id, new_sheet_name=f"{ws.title[:45]}_마이프차반영전_{stamp}")
+    prefix = f"{ws.title[:45]}_마이프차반영전_"
+    bk = sh.duplicate_sheet(ws.id, new_sheet_name=f"{prefix}{stamp}")
     sh.batch_update({"requests": [{"updateSheetProperties": {"properties": {"sheetId": bk.id, "hidden": True}, "fields": "hidden"}}]})
     print(f"  0. 영업 시트 백업 탭(숨김): {bk.title}")
+    from sync_sheet import keep_latest_backup
+    keep_latest_backup(sh, prefix, bk.id)   # 이 도구가 만든 백업 탭은 가장 최근 1개만 남긴다
     if changes:
         data = [{"range": rowcol_to_a1(r, c), "values": [[v]]} for r, c, v, _ in changes]
         for i in range(0, len(data), 5000):
