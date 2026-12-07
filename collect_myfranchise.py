@@ -350,7 +350,8 @@ def read_history_sheets(path, titles, id_field):
     return result
 
 
-def load_history(baseline, previous, baseline_tabs, previous_tab, id_field, *, sheet_rows=None):
+def load_history(baseline, previous, baseline_tabs, previous_tab, id_field, *, sheet_rows=None,
+                 previous_company_ids=None):
     initial = read_history_sheets(baseline, baseline_tabs, id_field)
     history = {
         key: {**row, "최초수집일": row["수집일"], "최종확인일": row["수집일"]}
@@ -359,6 +360,11 @@ def load_history(baseline, previous, baseline_tabs, previous_tab, id_field, *, s
     latest = sheet_rows if sheet_rows is not None else (
         read_history_sheets(previous, [previous_tab], id_field) if previous else {}
     )
+    if previous_company_ids is not None:
+        for snapshot in (initial, latest):
+            for brand_id, row in snapshot.items():
+                if row.get("본사ID"):
+                    previous_company_ids[brand_id].add(row["본사ID"])
     for key, row in latest.items():
         first = history.get(key, {}).get("최초수집일")
         history[key] = {
@@ -474,19 +480,69 @@ def comparison_value(field, value):
     return value
 
 
+def company_name_for_history(value):
+    """주식회사 표시와 공백을 제외한 비교값. 출력에는 현재 확인한 상호를 쓴다."""
+    name = "" if value is None else "".join(str(value).split())
+    return re.sub(r"㈜|\(주\)|（주）|주식회사", "", name)
+
+
+def current_company_spellings(rows, previous_company_ids):
+    counts = defaultdict(Counter)
+    present_ids = {row.get("본사ID") for row in rows}
+    for row in rows:
+        hq, name = row.get("본사ID"), row.get("본사명")
+        name_key = company_name_for_history(name)
+        if hq and name_key and row.get("본사명연결방법") == "공개 상세 본사명":
+            counts[hq, name_key][name] += 1
+    current = {key: min(names, key=lambda name: (-names[name], name)) for key, names in counts.items()}
+    # 이전 본사ID는 같은 브랜드의 이동 이력이 있고 현행 표기가 하나일 때만 따라간다.
+    retired = defaultdict(set)
+    for row in rows:
+        name_key = company_name_for_history(row.get("본사명"))
+        name = current.get((row.get("본사ID"), name_key))
+        if name:
+            for old_id in previous_company_ids.get(row["브랜드ID"], ()):
+                if old_id not in present_ids:
+                    retired[old_id, name_key].add(name)
+    for key, names in retired.items():
+        if len(names) == 1:
+            current[key] = next(iter(names))
+    return current
+
+
+def with_current_company_name(row, spellings):
+    name = row.get("본사명")
+    current = spellings.get((row.get("본사ID"), company_name_for_history(name)))
+    return {**row, "본사명": current} if current and current != name else row
+
+
 def changed_fields(old, record):
     changes = []
     for field in COMPARE_FIELDS:
         before = comparison_value(field, old.get(field))
         after = comparison_value(field, record.get(field))
-        if before is not None and after is not None and before != after:
-            changes.append(f"{field}: {before} → {after}")
+        if before is None or after is None or before == after:
+            continue
+        if field == "본사명" and company_name_for_history(before) == company_name_for_history(after):
+            continue
+        changes.append(f"{field}: {before} → {after}")
     return "\n".join(changes)
 
 
-def reconcile(current, history, today):
+def is_company_spelling_change(line):
+    if not line.startswith("본사명: "):
+        return False
+    before, arrow, after = line.removeprefix("본사명: ").partition(" → ")
+    return bool(arrow) and company_name_for_history(before) == company_name_for_history(after)
+
+
+def reconcile(current, history, today, *, spellings=None):
+    if spellings is None:
+        current = list(current)
+        spellings = current_company_spellings(current, {})
     seen = set()
     for record in current:
+        record = with_current_company_name(record, spellings)
         key = record["브랜드ID"]
         seen.add(key)
         old = history.get(key, {})
@@ -496,6 +552,9 @@ def reconcile(current, history, today):
             state, changes = "신규", None
         elif same_day:
             state, changes = old["수집 상태"], old.get("변경된 칸")
+            if state == "변경" and changes:
+                changes = "\n".join(line for line in changes.splitlines() if not is_company_spelling_change(line))
+                state = "변경" if changes else "변경 없음"
         else:
             changes = changed_fields(old, record)
             state = "변경" if changes else "변경 없음"
@@ -503,6 +562,7 @@ def reconcile(current, history, today):
                "최초수집일": first_seen, "최종확인일": today, "수집 상태": state, "변경된 칸": changes}
     for key, old in history.items():
         if key not in seen:
+            old = with_current_company_name(old, spellings)
             yield {**old, "공정위 연결키": ftc_key(old.get("사이트등록번호")),
                    "수집 상태": ABSENT, "변경된 칸": None}
 
@@ -813,9 +873,10 @@ def refresh_workbook(args):
         workbook_tab: history_rows(baseline_sheets[title][1], title, id_field)
         for workbook_tab, title, id_field in GOOGLE_TABS if title in baseline_sheets
     }
+    previous_company_ids = defaultdict(set)
     history = load_history(args.baseline, previous,
                            ["브랜드DB(현재탐색)", "가맹중단종료이력"], "브랜드DB", "브랜드ID",
-                           sheet_rows=google_history.get("브랜드DB"))
+                           sheet_rows=google_history.get("브랜드DB"), previous_company_ids=previous_company_ids)
     company_history = load_history(args.baseline, previous, ["전체본사DB"], "본사DB", "본사ID",
                                    sheet_rows=google_history.get("본사DB"))
     today = dt.datetime.now(KST).date()
@@ -826,7 +887,9 @@ def refresh_workbook(args):
         raise ValueError("전체 검색 결과와 수집 건수가 달라 기존 저장본을 보존했습니다")
     details = fetch_companies(records, args.delay)
     current = list(brand_records(records, details, history))
-    brands = list(reconcile(current, history, today))
+    spellings = current_company_spellings(current, previous_company_ids)
+    brands = list(reconcile(current, history, today, spellings=spellings))
+    company_history = {key: with_current_company_name(row, spellings) for key, row in company_history.items()}
     companies = list(company_records(brands, company_history, today))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=args.output.parent, suffix=".xlsx", delete=False) as file:

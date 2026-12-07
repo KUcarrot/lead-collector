@@ -6,12 +6,62 @@ API 키 없이 로직만 확인하는 오프라인 테스트.
 
 import sys
 import types
+from datetime import date
 
 import transform as T
 import sources
+from collect_myfranchise import (ABSENT, changed_fields, company_records, current_company_spellings,
+                                 reconcile, with_current_company_name)
+
+
+def test_myfranchise_company_changes():
+    for old, new in (("(주)명진푸드", "㈜명진푸드"), ("(주)트리고", "주식회사 트리고"),
+                     ("명진 푸드 (주)", "㈜명진푸드"), ("명진 푸드", "명진푸드"),
+                     ("상생에프앤비", "(주)상생에프앤비"), ("주식회사 상생에프앤비", "상생에프앤비")):
+        assert changed_fields({"본사명": old}, {"본사명": new}) == ""
+
+    old = {"본사명": "(주)트리고", "본사ID": "A", "표시매장수(개)": 5}
+    new = {"본사명": "㈜트리고", "본사ID": "B", "표시매장수(개)": 6}
+    assert changed_fields(old, new).splitlines() == ["본사ID: A → B", "표시매장수(개): 5 → 6"]
+    for old, new in (("(주)명진푸드", "㈜명진식품"),
+                     ("(유)명진푸드", "(주)명진푸드"), ("에이&비", "에이비")):
+        assert changed_fields({"본사명": old}, {"본사명": new}) == f"본사명: {old} → {new}"
+
+    first, today = date(2026, 11, 13), date(2026, 12, 7)
+    old = {"본사ID": "A", "본사명": "상생에프앤비", "탐색 상태": "중단", "브랜드명": "브랜드",
+           "표시매장수(개)": 5, "최초수집일": first, "최종확인일": first}
+    history = {key: {**old, "브랜드ID": key} for key in ("one", "two", "missing", "separate")}
+    history["separate"]["본사ID"] = "B"
+    current = [{**history["one"], "본사명": "(주)상생에프앤비", "본사명연결방법": "공개 상세 본사명"},
+               {**history["two"], "본사명연결방법": "직전 확인값", "표시매장수(개)": 6}]
+    brands = list(reconcile(current, history, today))
+    one, two, missing, separate = brands
+    assert one["수집 상태"] == "변경 없음" and two["변경된 칸"] == "표시매장수(개): 5 → 6"
+    assert one["본사명"] == two["본사명"] == missing["본사명"] == "(주)상생에프앤비"
+    assert missing["수집 상태"] == ABSENT and missing["최종확인일"] == first
+    assert separate["본사명"] == "상생에프앤비"
+    companies = {r["본사ID"]: r for r in company_records(brands, {}, today)}
+    assert companies["A"]["본사명"] == one["본사명"] and companies["B"]["본사명"] == separate["본사명"]
+
+    spellings = current_company_spellings(current, {"one": {"retired", "A"}})
+    retired = {"본사ID": "retired", "본사명": "상생에프앤비", "최종확인일": first}
+    assert with_current_company_name(retired, spellings) == {**retired, "본사명": "(주)상생에프앤비"}
+    assert with_current_company_name(separate, spellings) == separate
+    other = {**current[0], "브랜드ID": "other", "본사ID": "C", "본사명": "상생에프앤비"}
+    ambiguous = current_company_spellings([*current, other], {"one": {"retired"}, "other": {"retired"}})
+    assert with_current_company_name(retired, ambiguous) == retired
+
+    legacy_change = "본사명: 상생에프앤비 → (주)상생에프앤비"
+    for row in (one, two):
+        row["수집 상태"] = "변경"
+        row["변경된 칸"] = "\n".join(filter(None, (legacy_change, row.get("변경된 칸"))))
+    replay = list(reconcile(current, {r["브랜드ID"]: r for r in brands}, today))
+    assert replay[0]["수집 상태"] == "변경 없음" and not replay[0]["변경된 칸"]
+    assert replay[1]["수집 상태"] == "변경" and replay[1]["변경된 칸"] == "표시매장수(개): 5 → 6"
 
 
 def test_units():
+    test_myfranchise_company_changes()
     assert T.norm_company("(주)다날에프엔비") == T.norm_company("다날 에프엔비 주식회사")
     assert T.norm_brand("달콤.엔(Dal.Komm.N)") == "달콤엔"
     assert T.split_brands("원할머니, 박가부대") == ["원할머니", "박가부대"]
