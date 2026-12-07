@@ -117,6 +117,9 @@ def read_myfranchise(path):
 
 
 def canonicalize_myfranchise_columns(df):
+    if "탐색 상태" in df.columns:
+        # 통합 탭에서는 마이프차의 '중단·종료 미표시'를 알아보기 쉽게 '진행중'으로 쓴다.
+        df["탐색 상태"] = df["탐색 상태"].replace({"중단·종료 미표시": "진행중"})
     aliases = {
         "가맹점수(개)": "가맹점수",
         "직영점수(개)": "직영점수",
@@ -230,10 +233,32 @@ def upload_sheet(df, url):
         values.append([str(row.get(c, "") or "") for c in cols])
     for start in range(0, len(values), 5000):
         ws.update(values[start:start + 5000], f"A{start + 1}", value_input_option="RAW")
-    sh.batch_update({"requests": [{"updateSheetProperties": {
-        "properties": {"sheetId": ws.id, "gridProperties": {"frozenRowCount": 1}},
-        "fields": "gridProperties.frozenRowCount"}}]})
+    sh.batch_update({"requests": sheet_layout_requests(sh, ws.id, len(cols))})
     print(f"구글 시트 '{title}' 탭에 {len(df):,}행 기록 완료")
+
+
+HEADER_GRAY = {"red": 0.85, "green": 0.85, "blue": 0.85}
+
+
+def sheet_layout_requests(sh, sheet_id, width):
+    """머리글 고정·회색 칠하기, 그리고 '0-2. 공정위+마이프차' 탭 바로 오른쪽으로 옮기기."""
+    properties = {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}}
+    fields = "gridProperties.frozenRowCount"
+    merged_tab = getattr(config, "GSHEET_MERGED_TAB", "0-2. 공정위+마이프차")
+    anchor = next((ws for ws in sh.worksheets() if ws.title == merged_tab), None)
+    if anchor is not None:
+        # 인덱스는 옮기기 전 기준이라, 앞에서 오든 뒤에서 오든 +1이면 바로 오른쪽에 놓인다.
+        properties["index"] = anchor.index + 1
+        fields += ",index"
+    return [
+        {"updateSheetProperties": {"properties": properties, "fields": fields}},
+        {"repeatCell": {
+            "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": 1,
+                      "startColumnIndex": 0, "endColumnIndex": width},
+            "cell": {"userEnteredFormat": {"backgroundColor": HEADER_GRAY, "textFormat": {"bold": True}}},
+            "fields": "userEnteredFormat(backgroundColor,textFormat.bold)",
+        }},
+    ]
 
 
 def main():

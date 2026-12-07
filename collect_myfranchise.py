@@ -5,7 +5,7 @@
     python collect_myfranchise.py --raw     # 중단·종료 포함 검색 응답 → output/myfranchise.csv
     python collect_myfranchise.py --refresh-xlsx --baseline 본사DB.xlsx  # 로컬 미리보기
     python collect_myfranchise.py --refresh-xlsx --baseline 본사DB.xlsx --sheet-url URL --apply
-        # 구글의 new 0-1. 마이프차 영업시트·본사DB 두 탭을 갱신
+        # 구글의 0-1 마이프차(중단/종료 반영포함) 탭을 갱신 (본사DB는 엑셀에만)
     python collect_myfranchise.py --publish-xlsx 검증본.xlsx --sheet-url URL --apply  # 재수집 없이 반영
     python collect_myfranchise.py --check-query browser.graphql  # 브라우저 조회 쿼리 비교
 
@@ -597,10 +597,12 @@ def company_records(brands, history, today):
         ]))
 
 
+# (엑셀 탭, 구글 탭, ID 칸). 구글 탭이 None이면 엑셀에만 저장하고 시트에는 올리지 않는다.
 GOOGLE_TABS = (
-    ("브랜드DB", "new 0-1. 마이프차 영업시트", "브랜드ID"),
-    ("본사DB", "본사DB", "본사ID"),
+    ("브랜드DB", "0-1 마이프차(중단/종료 반영포함)", "브랜드ID"),
+    ("본사DB", None, "본사ID"),
 )
+LEGACY_GOOGLE_TITLES = {"new 0-1. 마이프차 영업시트": "0-1 마이프차(중단/종료 반영포함)"}
 
 
 def export_tables(brands, companies):
@@ -618,7 +620,7 @@ def sheet_value(value):
 
 
 def google_snapshot(spreadsheet):
-    titles = {title for _, title, _ in GOOGLE_TABS}
+    titles = {title for _, title, _ in GOOGLE_TABS if title}
     targets = {sheet.title: sheet for sheet in spreadsheet.worksheets() if sheet.title in titles}
     return {
         title: (sheet.id, sheet.get_all_values(value_render_option="UNFORMATTED_VALUE"))
@@ -636,6 +638,8 @@ def publish_google(spreadsheet, before, brands, companies):
     requests = []
     try:
         for (_, title, _), (fields, rows) in zip(GOOGLE_TABS, export_tables(brands, companies), strict=True):
+            if not title:
+                continue
             width = len(fields)
             height = len(rows) + 1
             stage_title = f"_마이프차_갱신_{uuid4().hex}"
@@ -719,9 +723,11 @@ def publish_google(spreadsheet, before, brands, companies):
             print(f"구글 임시 탭 정리 실패: {type(cleanup_error).__name__}", file=sys.stderr)
         raise
     published = {sheet.title: sheet for sheet in spreadsheet.worksheets()}
-    if any(title not in published for _, title, _ in GOOGLE_TABS):
+    if any(title and title not in published for _, title, _ in GOOGLE_TABS):
         raise ValueError("반영 후 구글 대상 탭을 확인할 수 없습니다")
     for (_, title, _), (fields, rows) in zip(GOOGLE_TABS, export_tables(brands, companies), strict=True):
+        if not title:
+            continue
         sheet = published[title]
         width = get_column_letter(len(fields))
         first = sheet.get(f"A1:{width}1", value_render_option="UNFORMATTED_VALUE")
@@ -729,6 +735,25 @@ def publish_google(spreadsheet, before, brands, companies):
         if sheet.row_count != len(rows) + 1 or (not first or first[0] != fields) or not rows or last != [[rows[-1][fields[0]]]]:
             raise ValueError(f"{title}: 반영 후 머리글 또는 마지막 행 확인 실패")
         print(f"{title} → {spreadsheet.url.split('#')[0]}#gid={sheet.id}")
+    place_next_to_mf_tab(spreadsheet)
+
+
+def place_next_to_mf_tab(spreadsheet):
+    """반영한 탭을 '0-1. 마이프차 영업시트' 바로 오른쪽에 GOOGLE_TABS 순서대로 둔다."""
+    anchor_title = getattr(config, "GSHEET_MF_TAB", "0-1. 마이프차 영업시트")
+    previous = anchor_title
+    for _, title, _ in GOOGLE_TABS:
+        if not title:
+            continue
+        sheets = {sheet.title: sheet for sheet in spreadsheet.worksheets()}
+        if previous not in sheets or title not in sheets:
+            return
+        # 인덱스는 옮기기 전 기준이라, 앞에서 오든 뒤에서 오든 +1이면 바로 오른쪽에 놓인다.
+        spreadsheet.batch_update({"requests": [{"updateSheetProperties": {
+            "properties": {"sheetId": sheets[title].id, "index": sheets[previous].index + 1},
+            "fields": "index",
+        }}]})
+        previous = title
 
 
 def write_workbook(path, brands, companies):
@@ -805,6 +830,19 @@ def verify_workbook(path, brands, companies):
             workbook.close()
 
 
+def rename_legacy_tabs(spreadsheet):
+    """예전 이름의 탭이 있고 새 이름 탭이 없으면 이름만 바꿔 이력을 그대로 잇는다."""
+    titles = {sheet.title: sheet for sheet in spreadsheet.worksheets()}
+    requests = [
+        {"updateSheetProperties": {"properties": {"sheetId": titles[old].id, "title": new}, "fields": "title"}}
+        for old, new in LEGACY_GOOGLE_TITLES.items() if old in titles and new not in titles
+    ]
+    if requests:
+        spreadsheet.batch_update({"requests": requests})
+        print("탭 이름 변경: " + ", ".join(f"{old} → {new}" for old, new in LEGACY_GOOGLE_TITLES.items()
+                                          if old in titles and new not in titles))
+
+
 def open_refresh_sheet(url):
     from dotenv import load_dotenv
 
@@ -814,6 +852,7 @@ def open_refresh_sheet(url):
     from sync_sheet import open_gsheet
 
     spreadsheet, _ = open_gsheet(url)
+    rename_legacy_tabs(spreadsheet)
     return spreadsheet
 
 
@@ -847,7 +886,7 @@ def publish_workbook(path, url):
     spreadsheet = open_refresh_sheet(url)
     before = google_snapshot(spreadsheet)
     for (tab, title, id_field), rows in zip(GOOGLE_TABS, (brands, companies), strict=True):
-        if title in before:
+        if title and title in before:
             old = history_rows(before[title][1], title, id_field)
             newest = max(r["최종확인일"] for r in rows)
             if any(isinstance(r.get("최종확인일"), dt.date) and r["최종확인일"] > newest
@@ -871,7 +910,7 @@ def refresh_workbook(args):
     previous = args.previous or (args.output if args.output.exists() and not args.apply else None)
     google_history = {
         workbook_tab: history_rows(baseline_sheets[title][1], title, id_field)
-        for workbook_tab, title, id_field in GOOGLE_TABS if title in baseline_sheets
+        for workbook_tab, title, id_field in GOOGLE_TABS if title and title in baseline_sheets
     }
     previous_company_ids = defaultdict(set)
     history = load_history(args.baseline, previous,
