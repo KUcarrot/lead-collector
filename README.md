@@ -1,4 +1,6 @@
-# 가맹본부 리드 자동 수집기
+# Franchise Lead Collector
+
+## Overview
 
 공정위(공정거래위원회) 가맹사업 공공데이터 API로 가맹 브랜드 정보를 모으고, 그 결과로 **영업 구글 시트를 자동으로 정리·보강**한다.
 
@@ -12,7 +14,7 @@
 | `dump_apis.py` | API 원본 응답을 한글 컬럼명으로 엑셀 저장 (데이터 확인용) |
 | `test_offline.py` | API 키 없이 로직만 시험 |
 
-## 통합 CSV
+## Integrated Export
 
 공정위 담당자가 준비한 `output/ftc.csv`와 마이프차 담당자가 만든
 `output/마이프차_전체갱신.xlsx`의 `브랜드DB` 탭을 입력으로 받아 `output/통합.csv`를 만듭니다.
@@ -49,22 +51,24 @@ python export_integrated.py --apply  # Google Sheets의 '통합' 탭만 갱신
 실행할 때마다 CSV와 월별 엑셀을 새로 만들며, `--apply`는 Google Sheets의 `통합` 탭만 이번 결과 그대로 교체합니다.
 탭은 `0-2. 공정위+마이프차` 바로 오른쪽에 둡니다.
 
-## 한눈에 보기
+## Workflow
 
 ```bash
-./run_all.sh                 # 전체 갱신: 수집 → 시트 정리(신규 브랜드 포함) → 담당자 탐색 → 담당자 반영 (약 1시간 20분)
-./run_all.sh --no-contacts   # 담당자 탐색 생략 (약 10분)
-./run_all.sh --no-new        # 신규 브랜드 추가 생략
-./run_all.sh --no-myfranchise  # 마이프차 수집·탭 갱신 생략
+python main.py                   # 전체 갱신
+python main.py --no-contacts     # 담당자 탐색 생략
+python main.py --no-new          # 신규 브랜드 추가 생략
+python main.py --no-myfranchise  # 마이프차 수집과 관련 탭 갱신 생략
 ```
 
-GitHub Actions가 **1·4·7·10월 1일 09:00(KST)**에 `run_all.sh`를 자동 실행한다 (아래 "3개월 자동 실행").
-단계별로 따로 돌리려면:
+분기 갱신은 공정위와 마이프차 데이터를 수집하고, 영업 시트 정리와 담당자 탐색을 거쳐 마이프차 영업 탭을 갱신한다. 이어서 공정위 `ftc.csv`와 마이프차 전체 갱신 엑셀을 생성하고, 홈페이지를 확인해 통합 탭에 반영한다.
+
+`python main.py --help`로 옵션을 확인할 수 있다. 위의 갱신 명령은 API 키와 서비스 계정 권한이 필요하며 실제 Google Sheets에 반영한다. 기존 `./run_all.sh` 명령도 같은 Python 진입점을 실행한다.
+
+공정위 수집 결과를 확인하고 영업 시트 반영 전에 미리보기를 만들려면 아래 명령을 순서대로 실행한다.
 
 ```bash
-python collect.py run --no-homepage --year auto   # 1) 공정위 데이터 수집 (기준년도 자동 선택, 약 5분)
-python sync_sheet.py                              # 2) 영업 시트 미리보기 — 시트는 바꾸지 않음
-python sync_sheet.py --apply                      # 3) 확인 후 반영 (숨김 백업 탭 1개 유지)
+python collect.py run --no-homepage --year auto
+python sync_sheet.py
 ```
 
 | 시트 컬럼 | 채우는 방법 |
@@ -79,16 +83,27 @@ python sync_sheet.py --apply                      # 3) 확인 후 반영 (숨김
 
 ---
 
-## 1. 설치
+## Code Reading Guide
+
+1. `main.py`에서 분기 갱신의 9단계와 각 단계가 사용하는 명령을 확인한다.
+2. `collect.py`, `build_ftc.py`, `collect_myfranchise.py`에서 데이터 수집과 파일 생성 흐름을 확인한다. 공통 설정은 `config.py`에 있다.
+3. `src/myfranchise_history.py`에서 수집 이력 읽기, 변경 감지, 본사별 집계를 확인한다.
+4. `sync_sheet.py`, `sync_myfranchise.py`, `export_integrated.py`에서 탭별 반영 및 통합 규칙을 확인한다. Google Sheets 연결과 백업 탭 정리는 `src/google_sheets.py`에서 처리한다.
+
+## Installation
+
+GitHub Actions는 Python 3.11을 사용한다.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+python -X utf8 -m pip install -r requirements.txt
 cp .env.example .env      # .env에 키 입력
 ```
 
-`.env`에 넣는 값:
+Windows PowerShell에서는 `.\.venv\Scripts\python.exe`로 설치 명령과 각 Python 스크립트를 실행할 수 있다. 홈페이지 JavaScript 렌더링을 사용하는 환경에는 `python -m playwright install chromium`으로 브라우저를 설치한다.
+
+`.env`에 넣는 값은 다음과 같다.
 
 | 키 | 내용 |
 |---|---|
@@ -98,7 +113,7 @@ cp .env.example .env      # .env에 키 입력
 
 `.env`, `service_account.json`, `output/`, `*.xlsx`는 `.gitignore`에 있어 git에 올라가지 않는다.
 
-## 2. API 활용신청
+## API Access
 
 공공데이터포털에서 아래 3개를 **각각 활용신청**한다 (인증키는 하나로 공통).
 
@@ -115,7 +130,7 @@ python collect.py probe               # 공정위 API 3개 + 네이버 검색이
 python collect.py probe --year 2025   # 해당 기준년도 데이터가 있는지
 ```
 
-## 3. 구글 시트 연결 (서비스 계정)
+## Google Sheets Setup
 
 1. Google Cloud 콘솔에서 프로젝트를 만들고 **Google Sheets API**를 사용 설정한다.
 2. IAM 및 관리자 → 서비스 계정 → 만들기 (3단계 끝의 '완료'까지).
@@ -125,7 +140,7 @@ python collect.py probe --year 2025   # 해당 기준년도 데이터가 있는�
 
 ---
 
-## 4. 수집 (collect.py)
+## FTC Collection
 
 ```bash
 python collect.py run --no-homepage   # 전체 수집, 공정위 데이터만 (약 5분) — 시트 동기화는 이걸로 충분
@@ -152,7 +167,7 @@ python collect.py run --from-sheet 영업시트.xlsx --limit 30   # 영업 시�
 - 작년(`BASE_YEAR - 1`) 브랜드 목록과 비교해 이름 변경을 잡는다. 표기만 다른 경우(`(주)큐아이그룹(Qi-group)` ↔ `(주)큐아이그룹`)는 변경으로 보지 않는다.
 - `가맹본부관리번호`는 공정위가 해마다 새로 매겨서 비교 키로 쓸 수 없다.
 
-## 5. 영업 시트 동기화 (sync_sheet.py)
+## Sales Sheet Sync
 
 수집 결과(가장 최근 `output/leads_*.csv`)를 기준으로 **영업 구글 시트를 직접 고친다.**
 
@@ -164,7 +179,7 @@ python sync_sheet.py --xlsx 영업시트.xlsx   # 구글 대신 로컬 엑셀 �
 
 미리보기 파일 탭: `바뀌는 행`, `값 채움·수정`, `신규 브랜드`, `전체`.
 
-### 하는 일
+### Update Rules
 
 | 작업 | 내용 |
 |---|---|
@@ -175,7 +190,7 @@ python sync_sheet.py --xlsx 영업시트.xlsx   # 구글 대신 로컬 엑셀 �
 | 중복 표시 | 같은 브랜드(브랜드관리번호 기준, 본부는 안 봄)가 2행 이상이면 그 행들의 `가맹본부(회사)`·`브랜드` 칸을 빨간 배경으로. 행은 합치지 않음 (담당자마다 단계·반응이 달라서) |
 | 신규 브랜드 추가 | 시트에 없는 브랜드 중 **총 매장수(가맹점수 + 직영점수) 20~100개**를 매장수 많은 순으로 마지막 데이터 행 다음부터 추가. `리드인입=공정위`, `구분=공정위 신규`, `영업단계=리드확보`, 번호는 이어서 매김 |
 
-### 시트에 만드는 컬럼
+### Added Columns
 
 | 컬럼 | 위치 | 내용 |
 |---|---|---|
@@ -186,7 +201,7 @@ python sync_sheet.py --xlsx 영업시트.xlsx   # 구글 대신 로컬 엑셀 �
 
 새 컬럼은 기존 머리글·칸 서식을 복사해서 만든다.
 
-### 바꾸지 않는 경우 (안전장치)
+### Safeguards
 
 - **기존 홈페이지는 덮어쓰지 않는다.** 공정위 홈페이지는 '본부' 사이트라 다른 브랜드 사이트일 수 있다. 본부에 브랜드가 여러 개면 빈칸도 네이버에서 브랜드명으로 먼저 찾는다. 검증되지 않은 후보는 `홈페이지 확인필요`.
 - **매장수가 2배 넘게 차이 나면** 매장수·직영점수·가맹점수를 그대로 두고 `확인필요(매장수 차이 큼: 시트 N / 공정위 M)`.
@@ -197,7 +212,7 @@ python sync_sheet.py --xlsx 영업시트.xlsx   # 구글 대신 로컬 엑셀 �
 - 빨간 중복 표시는 중복을 정리해도 자동으로 지워지지 않는다.
 - 자동으로 못 찾는 표기 차이는 `config.BRAND_ALIASES`에 `"시트 이름": "공정위 이름"`으로 추가한다.
 
-### 옵션
+### Options
 
 | 옵션 | 내용 |
 |---|---|
@@ -213,19 +228,20 @@ python sync_sheet.py --xlsx 영업시트.xlsx   # 구글 대신 로컬 엑셀 �
 - 네이버 검색 결과는 `output/naver_homepage_cache.json`에 하루 동안 저장해, 미리보기 후 `--apply` 때 다시 검색하지 않는다.
 - 구글 시트 쓰기는 5,000칸씩 보내고, 요청 한도(429)에 걸리면 기다렸다 재시도한다.
 
-## 6. 확인용 도구
+## Verification
 
 ```bash
 python verify.py 영업시트.xlsx     # 영업 시트(엑셀로 받은 것) ↔ 최근 수집 결과 비교 → output/verify_*.xlsx
 python dump_apis.py              # API 원본 → output/api_raw_<연도>.xlsx (머리글 '한글명 (영문필드)')
 python test_offline.py           # 키 없이 로직 시험 (뒤에 영업시트.xlsx를 주면 전체 흐름까지)
+python -m unittest discover -s tests  # 키 없이 분기 갱신의 단계 및 옵션 확인
 ```
 
 `verify.py` 판정: 일치(초록) / 근접(노랑) / 불일치(빨강) / 변경됨(보라 — 시트 값이 공정위의 작년 이름과 같음).
 
-## 7. 3개월 자동 실행 (GitHub Actions)
+## Quarterly Automation
 
-`.github/workflows/quarterly.yml`이 1·4·7·10월 1일 09:00(KST)에 `run_all.sh`를 실행한다 (최대 4시간, 보통 1시간 30분).
+`.github/workflows/quarterly.yml`은 1월, 4월, 7월, 10월의 1일 09:00(KST)에 `run_all.sh`를 통해 `main.py`를 실행한다.
 
 - 기준년도는 `--year auto`로 자동 선택: 최근 3개 연도 중 브랜드 수가 가장 많은 해의 95% 이상인 가장 최근 해 (새 연도는 등록이 진행 중이라 한동안 제외됨). `config.BASE_YEAR`를 매년 고칠 필요 없음.
 - 실행 결과(csv·xlsx·로그)는 Actions 실행 화면의 Artifacts에 30일 보관.
@@ -241,12 +257,12 @@ python test_offline.py           # 키 없이 로직 시험 (뒤에 영업시트
 
 ---
 
-## 참고: API별 필드
+## API Reference
 
 세 API는 공정위 관리번호로 연결된다. ①이 기준 목록이고, ②는 `가맹본부관리번호`로, ③은 `브랜드관리번호`로 ①에 붙는다.
 요청 공통 파라미터: `serviceKey`, `pageNo`, `numOfRows`(최대 1000), `resultType=json`, `jngBizCrtraYr`(기준년도).
 
-### ① 브랜드 목록 (15125467)
+### Brand List (15125467)
 
 `https://apis.data.go.kr/1130000/FftcBrandRlsInfo2_Service/getBrandinfo` — 브랜드 1개 = 1행 (2025년 11,164개)
 
@@ -260,7 +276,7 @@ python test_offline.py           # 키 없이 로직 시험 (뒤에 영업시트
 | `indutyLclasNm` / `indutyMlsfcNm` | 업종 대분류 / 중분류 | 업종 (③에 없을 때) |
 | `crno`, `jnghdqrtrsRprsvNm`, `majrGdsNm`, `jngBizStrtDate` | 법인번호, 대표자명, 주요상품, 가맹사업개시일 | 미사용 |
 
-### ② 가맹본부 일반 정보 상세 (15125450)
+### Franchise Headquarters (15125450)
 
 `https://apis.data.go.kr/1130000/FftcJnghdqrtrsGnrlDtl3_Service/getjnghdqrtrsGnlinfo2` — 본부 1개 = 1행 (2025년 8,636개)
 
@@ -272,7 +288,7 @@ python test_offline.py           # 키 없이 로직 시험 (뒤에 영업시트
 | `jnghdqrtrsConmNm` | 가맹본부 상호명 | 가맹본부(회사) (①의 `corpNm`이 비었을 때) |
 | `jnghdqrtrsRprsTelno`, `lctnDaddr`, `affltsCnt`, `entScaleNm` 등 | 대표전화, 상세주소, 계열회사 수, 기업규모 | 미사용 |
 
-### ③ 브랜드 가맹점 및 직영점정보 (15125490)
+### Franchise and Direct Stores (15125490)
 
 `https://apis.data.go.kr/1130000/FftcBrandFrcsDropInfo3_Service/getbrandFrcsDmsstus2` — 브랜드당 17개 지역 행 + `전체` 1행 (약 20만 행)
 
@@ -283,11 +299,11 @@ python test_offline.py           # 키 없이 로직 시험 (뒤에 영업시트
 | `indutyLclasNm` / `indutyMlsfcNm` | 업종 대분류 / 중분류 | 업종 |
 | `areaNm` | 지역명 | `전체` 행만 사용 |
 
-### NAVER API HUB 검색
+### NAVER API HUB Search
 
 지역 `/search/v1/local`, 웹문서 `/search/v1/webkr`. 공정위에 홈페이지가 없는(또는 본부 브랜드가 여러 개인) 브랜드만 검색한다. 블로그·배달앱·SNS·언론사 도메인은 제외. 하루 25,000회 한도.
 
-## 주의
+## Limitations
 
 - 정보공개서는 1년에 한 번, 전년도 말 기준으로 갱신된다. 3개월마다 돌려도 매장수는 연 1회만 바뀐다 (기준년도는 `--year auto`가 자동으로 올림).
 - 공정위 주소는 정보공개서에 등록된 **본사 소재지**라 실제 사무실과 다를 수 있다 (원래 주소는 `변경이전주소`에 남음).
@@ -295,7 +311,7 @@ python test_offline.py           # 키 없이 로직 시험 (뒤에 영업시트
 
 ---
 
-## 마이프차 탭(0-1) · 공정위+마이프차 탭(0-2)
+## MyFranchise Sheet Sync
 
 멘토 요청: 시트1 공정위(= 0. 영업 시트) / 시트2 마이프차 / 시트3 공정위+마이프차. 공정위와 같은 3개월 자동 갱신.
 목적: 콜드메일 보낼 담당자 정보.
@@ -320,7 +336,7 @@ python sync_myfranchise.py --apply     # 3) 영업 시트 오른쪽에 0-1·0-2 
   예: '산더미 미성 돼지국밥'(가맹본부 칸에 적힘, 번호 없음) → 산더미미성돼지국밥(2026년 자료)으로 연결, 마이프차 행과 합쳐 `공통` 한 줄.
 - 그래도 못 찾은 행(공정위 최근 5년·마이프차 어디에도 없음)은 실제 브랜드인지 확인할 수 없어 **0-2 탭에 가져오지 않는다** (주로 협력사·비프랜차이즈·메모 행).
 
-**0. 영업 시트에도 반영** (`run_all.sh`는 `--fill-sales`까지 자동)
+**0. 영업 시트에도 반영** (분기 갱신에는 `--fill-sales` 포함)
 - `--fill-sales`: 0-2에서 채운 공정위 값을 0. 영업 시트의 **빈 칸**에도 쓴다. 브랜드를 가맹본부 칸에 적은 행은 브랜드 칸으로 옮기고 본부 칸은 공정위 본사명으로.
 - `--prune-sales`: 0. 영업 시트에서 공정위(최근 5년)·마이프차 어디에도 없고 **영업 진행 전**(영업단계 빈칸·리드확보)인 행을 **삭제**. 컨택·협의·계약 등 진행 중인 행은 남긴다 (수동으로만, 자동 실행에는 넣지 않음).
 - 둘 다 `--apply`와 함께 쓰고, 바꾸기 전에 0. 탭 전체를 숨김 백업(`…_마이프차반영전_월일_시분`)한다.
@@ -358,12 +374,12 @@ python sync_myfranchise.py --contacts output/mf_summary.csv --apply
 
 두 탭은 매번 통째로 다시 쓴다. 0-1 탭 담당자 칸은 유지되지만 다른 칸의 메모·수정은 사라지므로 메모는 영업 시트에 한다.
 
-**홈페이지·주소 확인** (`--homepage-check`, `run_all.sh` 자동, `homepage_check.py`)
+**홈페이지·주소 확인** (`--homepage-check`, 분기 갱신에 포함, `homepage_check.py`)
 - 홈페이지가 없는 브랜드는 네이버 검색(지역·웹문서)으로 후보를 찾는다.
 - 홈페이지(기존·후보)를 열어 **하단 사업자번호가 공정위 사업자번호와 같을 때만** 진짜 홈페이지로 보고 채운다(`검증됨`). 네이버 후보는 대부분 포털·블로그라, 확인 안 된 후보는 쓰지 않는다.
 - 검증된 홈페이지 하단 주소가 공정위·시트 주소와 다르면 **주소를 하단 주소로 바꾸고 원래 주소는 `변경이전주소`**에. 0. 영업 시트에도 `--fill-sales`로 같이 반영.
   예: 빨콩 — 공정위 '경기 화성시 비봉면…' → 홈페이지 하단 '인천 부평구 시장로 20 3층'.
-- 그래서 `run_all.sh`의 `sync_sheet.py`는 `--addr-fill-only`(공정위 주소는 빈 칸만)로 돌린다. 공정위 주소로 다시 덮어쓰지 않게.
+- 분기 갱신에서 `sync_sheet.py`는 `--addr-fill-only`로 실행해 공정위 주소를 빈 칸에만 채운다.
 - 확인 결과는 `output/homepage_check.json`에 30일 동안 재사용. 처음엔 브랜드 1만여 개 방문·네이버 검색이라 오래 걸린다.
 
 **취소선**: 0. 영업 시트에서 취소선이 그어진 칸(예: 바뀐 담당자)은 0-2 탭의 같은 칸, 0-1 탭의 담당자 칸에도 취소선으로 표시한다. 탭을 다시 쓸 때마다 영업 시트 기준으로 새로 맞춘다.

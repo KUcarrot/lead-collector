@@ -38,6 +38,7 @@ import re
 import pandas as pd
 
 import config
+from src.google_sheets import keep_latest_backup, open_gsheet
 
 MF_TAB = getattr(config, "GSHEET_MF_TAB", "0-1. 마이프차 영업시트")
 MERGED_TAB = getattr(config, "GSHEET_MERGED_TAB", "0-2. 공정위+마이프차")
@@ -665,7 +666,6 @@ def main():
     sh = ws = contacts = None
     old, sales = {}, []
     if not args.no_sheet:
-        from sync_sheet import open_gsheet
         sh, ws = open_gsheet(args.url)
         if ws.title in (MF_TAB, MERGED_TAB):
             raise SystemExit(f"--url의 gid가 '{ws.title}' 탭입니다. 영업 시트(0. 탭)를 연 상태의 URL을 넣어 주세요.")
@@ -748,7 +748,6 @@ def update_sales_sheet(sh, ws, changes, prune):
     bk = sh.duplicate_sheet(ws.id, new_sheet_name=f"{prefix}{stamp}")
     sh.batch_update({"requests": [{"updateSheetProperties": {"properties": {"sheetId": bk.id, "hidden": True}, "fields": "hidden"}}]})
     print(f"  0. 영업 시트 백업 탭(숨김): {bk.title}")
-    from sync_sheet import keep_latest_backup
     keep_latest_backup(sh, prefix, bk.id)   # 이 도구가 만든 백업 탭은 가장 최근 1개만 남긴다
     if changes:
         data = [{"range": rowcol_to_a1(r, c), "values": [[v]]} for r, c, v, _ in changes]

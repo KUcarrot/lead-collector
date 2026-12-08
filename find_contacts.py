@@ -10,6 +10,8 @@ from urllib.parse import unquote, urldefrag, urlparse, urljoin
 import requests
 from bs4 import BeautifulSoup
 
+import config
+
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
 TIMEOUT = 15
 MIN_TEXT_LEN = 1000  # 이보다 짧으면 SPA/차단 의심 → 렌더링 전환
@@ -429,7 +431,8 @@ def main():
         global NO_EMAIL
         NO_EMAIL = True
     infile = pathlib.Path(args.infile)
-    outdir = pathlib.Path("output"); outdir.mkdir(exist_ok=True)
+    outdir = pathlib.Path(config.OUTPUT_DIR)
+    outdir.mkdir(exist_ok=True)
     rows = list(csv.DictReader(open(infile, encoding="utf-8-sig")))
     cols = set(rows[0].keys()) if rows else set()
     if not cols & set(COL_URL):
@@ -504,7 +507,7 @@ def main():
         w = csv.DictWriter(f, fieldnames=fields, restval="")
         w.writeheader(); w.writerows(summary)
     from collections import Counter
-    print(f"\n완료: {len(summary)}곳 (방문 {len(done)}곳) → output/summary.csv")
+    print(f"\n완료: {len(summary)}곳 (방문 {len(done)}곳) → {outdir.as_posix()}/summary.csv")
     print("상태:", dict(Counter(x["자동화_상태"] for x in summary)))
 
 

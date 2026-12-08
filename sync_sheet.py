@@ -33,6 +33,7 @@ import pandas as pd
 
 import config
 import transform as T
+from src.google_sheets import keep_latest_backup, open_gsheet
 
 NEW_COLS = ["공정위 확인", "사업자번호", "브랜드관리번호", "이전 가맹본부", "이전 브랜드"]
 HEADER_ROWS = (2, 3, 4)          # 시트 머리글이 있는 행 (1부터)
@@ -710,21 +711,6 @@ def apply_xlsx(src, sheet_name, actions, layout, out_path):
     wb.save(out_path)
 
 
-def open_gsheet(url):
-    import gspread
-    m = re.search(r"/d/([\w-]+)", url)
-    gid = re.search(r"gid=(\d+)", url)
-    if not m:
-        raise SystemExit("구글 시트 URL에서 ID를 못 찾음")
-    sa = os.environ.get("GOOGLE_SA_JSON")
-    if not sa or not os.path.exists(sa):
-        raise SystemExit(".env의 GOOGLE_SA_JSON(서비스 계정 키 파일)이 없습니다. README '구글 시트 연결'을 참고하세요.")
-    from gspread.http_client import BackOffHTTPClient   # 요청 한도(429) 걸리면 기다렸다 재시도
-    sh = gspread.service_account(filename=sa, http_client=BackOffHTTPClient).open_by_key(m.group(1))
-    ws = sh.get_worksheet_by_id(int(gid.group(1))) if gid else sh.sheet1
-    return sh, ws
-
-
 def contact_only_plan(values, contacts):
     """연락처 동기화는 공정위 수집 결과 없이 독립 실행할 수 있다."""
     labels = {"브랜드", "브랜드관리번호"}
@@ -742,16 +728,6 @@ def contact_only_plan(values, contacts):
     layout["new_first"] = layout["last_col"] + 1
     actions, notes = plan_contacts(values, layout, contacts, headers)
     return [("header", row, col, label) for col, label, row in inserts] + actions, layout, notes
-
-
-def keep_latest_backup(sh, prefix, keep_id):
-    """백업 탭은 가장 최근 1개만 남기고 숨긴다 (이 도구가 만든 '…_백업_월일_시분' 탭만 대상)."""
-    reqs = [{"updateSheetProperties": {"properties": {"sheetId": keep_id, "hidden": True}, "fields": "hidden"}}]
-    old = [w for w in sh.worksheets(exclude_hidden=False) if w.title.startswith(prefix) and w.id != keep_id]
-    reqs += [{"deleteSheet": {"sheetId": w.id}} for w in old]
-    sh.batch_update({"requests": reqs})
-    if old:
-        print(f"  이전 백업 탭 {len(old)}개 삭제: {', '.join(w.title.replace(prefix, '') for w in old)}")
 
 
 def apply_gsheet(sh, ws, actions, layout):

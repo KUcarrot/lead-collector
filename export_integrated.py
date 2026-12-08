@@ -10,6 +10,7 @@ from pathlib import Path
 import pandas as pd
 
 import config
+from src.google_sheets import open_gsheet
 
 
 def clean(value):
@@ -207,7 +208,6 @@ def previous_homepages(url):
         return {}
     from dotenv import load_dotenv
     load_dotenv()
-    from sync_sheet import open_gsheet
     import gspread
     sh, _ = open_gsheet(url)
     try:
@@ -371,7 +371,6 @@ def build(ftc, mf):
 def upload_sheet(df, url):
     from dotenv import load_dotenv
     load_dotenv()
-    from sync_sheet import open_gsheet
     import gspread
     sh, _ = open_gsheet(url)
     title = "통합"
